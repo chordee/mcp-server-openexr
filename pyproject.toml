@@ -1,10 +1,10 @@
 [project]
 name = "mcp-server-openexr"
-version = "0.1.0"
+version = "0.3.0"
 description = "MCP Server for querying OpenEXR file metadata, channels, and pixel statistics"
 requires-python = ">=3.11"
 dependencies = [
-    "mcp[cli]>=1.6.0",
+    "mcp>=2,<3",
     "openexr>=3.3.0",
     "numpy>=1.26.0",
     "openimageio>=3.0.0",

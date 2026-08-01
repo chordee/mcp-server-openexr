@@ -1,9 +1,10 @@
 """MCP tool definitions for the OpenEXR server."""
 
 import asyncio
+from importlib.metadata import version
 from typing import Annotated
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 from pydantic import Field
 
 from exr_reader import ExrReader
@@ -11,7 +12,7 @@ from exr_video_writer import ExrVideoWriter
 from tx_reader import TxReader
 from dpx_reader import DpxReader
 
-mcp = FastMCP("mcp-server-openexr")
+mcp = MCPServer("mcp-server-openexr", version=version("mcp-server-openexr"))
 EXR = ExrReader()
 VIDEO = ExrVideoWriter()
 TX = TxReader()
