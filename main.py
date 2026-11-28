@@ -200,8 +200,9 @@ async def exr_sequence_to_video(
         Field(description=(
             "Channel names for RGB output. null = auto-detect. "
             "Use 3 separate names (e.g. ['R','G','B'] or ['beauty.R','beauty.G','beauty.B']) "
-            "or 1 packed name ending in RGB/RGBA (e.g. ['RGBA'] or ['beauty.RGBA']); "
-            "the A of a packed RGBA name is used as alpha for prores_4444."
+            "or 1 packed name ending in RGB/RGBA (e.g. ['RGBA'] or ['beauty.RGBA']), "
+            "or 1 layer name (e.g. ['beauty'] for beauty.R/G/B, plus beauty.A when present). "
+            "The A of a packed or layer name is used as alpha for prores_4444."
         ))
     ] = None,
     part_index: Annotated[int, Field(description="Part index to read (0-based)", ge=0)] = 0,
@@ -219,7 +220,9 @@ async def exr_sequence_to_video(
     - h264: H.264, .mp4 — widely compatible, good for dailies and review
     - h265: H.265, .mp4 — better compression, requires modern player support
     - prores_hq: Apple ProRes HQ, .mov — high quality, common in VFX and editorial
-    - prores_4444: Apple ProRes 4444, .mov — maximum quality, encodes alpha when an A channel is present
+    - prores_4444: Apple ProRes 4444, .mov — maximum quality. Alpha is encoded when auto-detection
+      finds an A channel or channels names a packed RGBA or layer with .A; three explicit
+      channel names (R, G, B) produce video without alpha.
 
     Typical usage:
     - ACEScg EXR → sRGB review video: input_colorspace='acescg', output_colorspace='srgb'
@@ -230,7 +233,8 @@ async def exr_sequence_to_video(
     Use tonemap='reinhard' when the source has HDR values well above 1.0.
     Frames are sorted by the last numeric run in the filename (e.g. frame.0001.exr, shot.10.beauty.exr).
     Each frame is rendered at its displayWindow size; frames whose displayWindow differs from
-    the first frame are skipped and listed in frame_errors. The output file is only replaced
+    the first frame are skipped. frame_errors lists at most 10 skipped frames and
+    frame_error_count gives the total. The output file is only replaced
     after ffmpeg succeeds.
     """
     return await _handle_errors(

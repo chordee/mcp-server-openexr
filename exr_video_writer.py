@@ -1,5 +1,6 @@
 """Convert EXR sequences to video using the bundled ffmpeg binary from imageio-ffmpeg."""
 
+import contextlib
 import fnmatch
 import os
 import subprocess
@@ -42,7 +43,8 @@ def _resolve_channels(
 ) -> tuple[tuple[list[str], str | None] | None, str | None]:
     """Return ((rgb_names, alpha_name), None) or (None, error_str).
 
-    requested: None (auto-detect), 3 names, or 1 packed name such as 'RGBA' or 'beauty.RGB'.
+    requested: None (auto-detect), 3 names, or 1 packed name such as 'RGBA', 'beauty.RGB',
+    or a bare layer name such as 'beauty' (beauty.R/G/B, plus beauty.A when present).
     """
     if requested is None:
         for r, g, b, a in (("R", "G", "B", "A"), ("r", "g", "b", "a")):
@@ -58,12 +60,14 @@ def _resolve_channels(
             (s for s in ("RGBA", "rgba", "RGB", "rgb") if packed.endswith(s)), None
         )
         if letters is None:
-            return None, f"Packed channel '{packed}' must end with RGB or RGBA"
-        prefix = packed[: -len(letters)]
+            prefix = packed + "."
+            letters = "RGBA" if prefix + "A" in available else "RGB"
+        else:
+            prefix = packed[: -len(letters)]
         names = [prefix + c for c in letters[:3]]
         alpha = prefix + letters[3] if len(letters) == 4 else None
     else:
-        return None, f"channels must be 3 names or 1 packed RGB/RGBA name, got {len(requested)}"
+        return None, f"channels must be 3 names or 1 packed RGB/RGBA or layer name, got {len(requested)}"
 
     missing = [n for n in names + ([alpha] if alpha else []) if n not in available]
     if missing:
@@ -73,9 +77,12 @@ def _resolve_channels(
 
 def _display_canvas(part: OpenEXR.Part, name: str) -> np.ndarray:
     """Place a channel's dataWindow pixels on a zero canvas the size of the displayWindow."""
+    ch = part.channels[name]
+    if ch.xSampling != 1 or ch.ySampling != 1:
+        raise ValueError(f"channel '{name}' is subsampled ({ch.xSampling}, {ch.ySampling}); not supported")
     (dx0, dy0), (dx1, dy1) = part.header["dataWindow"]
     (wx0, wy0), (wx1, wy1) = part.header["displayWindow"]
-    px = np.asarray(part.channels[name].pixels, dtype=np.float32)
+    px = np.asarray(ch.pixels, dtype=np.float32)
     canvas = np.zeros((int(wy1 - wy0 + 1), int(wx1 - wx0 + 1)), dtype=np.float32)
 
     x0, y0 = max(dx0, wx0), max(dy0, wy0)
@@ -206,6 +213,12 @@ class ExrVideoWriter:
             if resolved is None:
                 return {"error": err}
             rgb_names, alpha_name = resolved
+            subsampled = [
+                c.name for c in h0["channels"]
+                if c.name in rgb_names + [alpha_name] and (c.xSampling != 1 or c.ySampling != 1)
+            ]
+            if subsampled:
+                return {"error": f"Subsampled channels are not supported: {subsampled}"}
             (wx0, wy0), (wx1, wy1) = h0["displayWindow"]
             W, H = int(wx1 - wx0 + 1), int(wy1 - wy0 + 1)
         except Exception as e:
@@ -242,103 +255,110 @@ class ExrVideoWriter:
         if effective_crf is not None:
             codec_args += ["-crf", str(effective_crf)]
 
-        root, ext = os.path.splitext(output_path)
-        partial_path = f"{root}.partial{ext}"
+        # A unique staging file per call, beside the output so os.replace stays on one filesystem.
+        # It keeps the output extension because ffmpeg picks the container from it.
+        fd, partial_path = tempfile.mkstemp(
+            prefix=f".{os.path.basename(output_path)}.", suffix=os.path.splitext(output_path)[1], dir=out_dir
+        )
+        os.close(fd)
+        try:
+            ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+            cmd = [
+                ffmpeg_exe, "-y",
+                "-f", "rawvideo", "-vcodec", "rawvideo",
+                "-s", f"{enc_W}x{enc_H}",
+                "-r", str(fps),
+                "-pix_fmt", "rgba" if use_alpha else "rgb24",
+                "-i", "pipe:0",
+                *vf_args,
+                *codec_args,
+                partial_path,
+            ]
 
-        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-        cmd = [
-            ffmpeg_exe, "-y",
-            "-f", "rawvideo", "-vcodec", "rawvideo",
-            "-s", f"{enc_W}x{enc_H}",
-            "-r", str(fps),
-            "-pix_fmt", "rgba" if use_alpha else "rgb24",
-            "-i", "pipe:0",
-            *vf_args,
-            *codec_args,
-            partial_path,
-        ]
+            frames_written = 0
+            frame_errors = []
+            pipe_broken = False
 
-        frames_written = 0
-        frame_errors = []
-        pipe_broken = False
-
-        # stderr goes to a file: a pipe left unread until the end can fill and deadlock ffmpeg.
-        with tempfile.TemporaryFile() as stderr_file:
-            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=stderr_file)
-            stdin = proc.stdin
-            assert stdin is not None
-            try:
-                for fname in sorted_files:
-                    fpath = os.path.join(directory, fname)
-                    try:
-                        part = OpenEXR.File(fpath, separate_channels=True).parts[part_index]
-                        (x0, y0), (x1, y1) = part.header["displayWindow"]
-                        if (int(x1 - x0 + 1), int(y1 - y0 + 1)) != (W, H):
-                            frame_errors.append(
-                                f"{fname}: displayWindow {x1 - x0 + 1}x{y1 - y0 + 1} differs from first frame {W}x{H}; skipped"
-                            )
+            # stderr goes to a file: a pipe left unread until the end can fill and deadlock ffmpeg.
+            with tempfile.TemporaryFile() as stderr_file:
+                proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=stderr_file)
+                stdin = proc.stdin
+                assert stdin is not None
+                try:
+                    for fname in sorted_files:
+                        fpath = os.path.join(directory, fname)
+                        try:
+                            part = OpenEXR.File(fpath, separate_channels=True).parts[part_index]
+                            (x0, y0), (x1, y1) = part.header["displayWindow"]
+                            if (int(x1 - x0 + 1), int(y1 - y0 + 1)) != (W, H):
+                                frame_errors.append(
+                                    f"{fname}: displayWindow {x1 - x0 + 1}x{y1 - y0 + 1} differs from first frame {W}x{H}; skipped"
+                                )
+                                continue
+                            rgb = np.stack([_display_canvas(part, n) for n in rgb_names], axis=-1)
+                            frame = _color_pipeline(rgb, input_colorspace, output_colorspace, tonemap, exposure)
+                            if alpha_name is not None:
+                                alpha = np.clip(np.nan_to_num(_display_canvas(part, alpha_name)), 0.0, 1.0)
+                                frame = np.concatenate(
+                                    [frame, (alpha * 255.0).round().astype(np.uint8)[..., None]], axis=-1
+                                )
+                        except Exception as e:
+                            frame_errors.append(f"{fname}: {e}")
                             continue
-                        rgb = np.stack([_display_canvas(part, n) for n in rgb_names], axis=-1)
-                        frame = _color_pipeline(rgb, input_colorspace, output_colorspace, tonemap, exposure)
-                        if alpha_name is not None:
-                            alpha = np.clip(np.nan_to_num(_display_canvas(part, alpha_name)), 0.0, 1.0)
-                            frame = np.concatenate(
-                                [frame, (alpha * 255.0).round().astype(np.uint8)[..., None]], axis=-1
-                            )
-                    except Exception as e:
-                        frame_errors.append(f"{fname}: {e}")
-                        continue
+
+                        try:
+                            stdin.write(np.ascontiguousarray(frame[:enc_H, :enc_W]).tobytes())
+                        except OSError:
+                            pipe_broken = True
+                            break
+                        frames_written += 1
 
                     try:
-                        stdin.write(np.ascontiguousarray(frame[:enc_H, :enc_W]).tobytes())
+                        stdin.close()
                     except OSError:
                         pipe_broken = True
-                        break
-                    frames_written += 1
-
-                try:
-                    stdin.close()
-                except OSError:
-                    pipe_broken = True
-                proc.wait()
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
                     proc.wait()
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
 
-            stderr_file.seek(0)
-            stderr_text = stderr_file.read().decode(errors="replace")
+                stderr_file.seek(0)
+                stderr_text = stderr_file.read().decode(errors="replace")
 
-        if proc.returncode != 0 or pipe_broken or frames_written == 0:
-            if os.path.exists(partial_path):
-                os.remove(partial_path)
-            result: dict[str, Any] = {
-                "error": "ffmpeg encoding failed" if proc.returncode != 0 or pipe_broken else "No frames could be encoded",
-                "stderr": stderr_text[-2000:],
+            if proc.returncode != 0 or pipe_broken or frames_written == 0:
+                result: dict[str, Any] = {
+                    "error": "ffmpeg encoding failed" if proc.returncode != 0 or pipe_broken else "No frames could be encoded",
+                    "stderr": stderr_text[-2000:],
+                }
+                if frame_errors:
+                    result["frame_errors"] = frame_errors[:10]
+                    result["frame_error_count"] = len(frame_errors)
+                return result
+
+            os.replace(partial_path, output_path)
+
+            result = {
+                "output_path": output_path,
+                "frames": frames_written,
+                "input_resolution": f"{enc_W}x{enc_H}",
+                "output_resolution": f"{out_W}x{out_H}",
+                "fps": fps,
+                "codec": codec,
+                "crf": effective_crf,
+                "input_colorspace": input_colorspace,
+                "output_colorspace": output_colorspace,
+                "tonemap": tonemap,
+                "exposure": exposure,
+                "scale": scale,
+                "channels": rgb_names + ([alpha_name] if use_alpha else []),
             }
+            if notes:
+                result["notes"] = notes
             if frame_errors:
                 result["frame_errors"] = frame_errors[:10]
+                result["frame_error_count"] = len(frame_errors)
             return result
-
-        os.replace(partial_path, output_path)
-
-        result = {
-            "output_path": output_path,
-            "frames": frames_written,
-            "input_resolution": f"{enc_W}x{enc_H}",
-            "output_resolution": f"{out_W}x{out_H}",
-            "fps": fps,
-            "codec": codec,
-            "crf": effective_crf,
-            "input_colorspace": input_colorspace,
-            "output_colorspace": output_colorspace,
-            "tonemap": tonemap,
-            "exposure": exposure,
-            "scale": scale,
-            "channels": rgb_names + ([alpha_name] if use_alpha else []),
-        }
-        if notes:
-            result["notes"] = notes
-        if frame_errors:
-            result["frame_errors"] = frame_errors[:10]
-        return result
+        finally:
+            with contextlib.suppress(OSError):
+                os.remove(partial_path)

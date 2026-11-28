@@ -53,6 +53,40 @@ def write_tiled(path):
     return str(path)
 
 
+def tiles(mode=OpenEXR.LevelMode.ONE_LEVEL):
+    t = OpenEXR.TileDescription()
+    t.xSize, t.ySize, t.mode = 16, 16, mode
+    return t
+
+
+def write_tiled_multipart(path):
+    hdr = {"compression": OpenEXR.ZIP_COMPRESSION, "type": OpenEXR.tiledimage, "tiles": tiles()}
+    parts = [
+        OpenEXR.Part(dict(hdr), {"R": np.ones((20, 40), np.float16)}, "beauty"),
+        OpenEXR.Part(dict(hdr), {"Z": np.full((20, 40), 3, np.float32)}, "depth"),
+    ]
+    OpenEXR.File(parts).write(str(path))
+    return str(path)
+
+
+def write_mipmapped(path):
+    src = path.with_suffix(".src.exr")
+    write_rgb(src, h=32, w=64)
+    cfg = oiio.ImageSpec()
+    cfg.attribute("maketx:fileformatname", "exr")
+    assert oiio.ImageBufAlgo.make_texture(oiio.MakeTxTexture, str(src), str(path), cfg)
+    assert OpenEXR.File(str(path)).parts[0].header["tiles"].mode != OpenEXR.LevelMode.ONE_LEVEL
+    return str(path)
+
+
+def write_subsampled(path, name="p", sampling=2):
+    win = window(0, 0, 7, 7)
+    hdr = {**scanline(), "dataWindow": win, "displayWindow": win}
+    ch = OpenEXR.Channel("Y", np.ones((8 // sampling, 8 // sampling), np.float32), sampling, sampling, True)
+    OpenEXR.File([OpenEXR.Part(hdr, {"Y": ch}, name)]).write(str(path))
+    return str(path)
+
+
 def write_deep(path, value=1.0):
     z = np.empty((2, 3), dtype=object)
     for idx in np.ndindex(z.shape):
@@ -132,13 +166,35 @@ def test_reframe_rejects_empty_result(tmp_path):
 # ---------- extract ----------
 
 def test_extract_tiled_part(tmp_path):
-    result = EXR.extract_part(write_tiled(tmp_path / "t.exr"), part_index=0)
-    # OIIO names single-part files with an empty name, so extraction reports that clearly.
-    if "error" in result:
-        assert "no name" in result["error"]
-        assert not any(p.is_dir() for p in tmp_path.iterdir())
-        return
-    assert OpenEXR.File(result["output_path"]).parts[0].type() == OpenEXR.Storage.tiledimage
+    result = EXR.extract_part(write_tiled_multipart(tmp_path / "t.exr"), part_name="depth")
+    assert "error" not in result, result
+    out = OpenEXR.File(result["output_path"], separate_channels=True).parts[0]
+    assert out.type() == OpenEXR.Storage.tiledimage
+    assert np.all(out.channels["Z"].pixels == 3)
+
+
+def test_reframe_mipmapped_input(tmp_path):
+    src = write_mipmapped(tmp_path / "mip.exr")
+    reframed = EXR.reframe(src, str(tmp_path / "r.exr"), 1.0, "crop")
+    assert "error" not in reframed, reframed
+    out = OpenEXR.File(str(tmp_path / "r.exr")).parts[0]
+    assert out.type() == OpenEXR.Storage.tiledimage
+    assert out.header["tiles"].mode == OpenEXR.LevelMode.ONE_LEVEL
+
+
+def test_extract_unnamed_part_is_rejected(tmp_path):
+    src = write_tiled(tmp_path / "t.exr")
+    assert OpenEXR.File(src).parts[0].name() == ""
+    result = EXR.extract_part(src, part_index=0)
+    assert "no name" in result["error"]
+    assert not any(p.is_dir() for p in tmp_path.iterdir())
+
+
+def test_extract_keeps_subsampling(tmp_path):
+    result = EXR.extract_part(write_subsampled(tmp_path / "s.exr", name="luma"), part_name="luma")
+    assert "error" not in result, result
+    y = OpenEXR.File(result["output_path"], separate_channels=True).parts[0].channels["Y"]
+    assert (y.xSampling, y.ySampling, bool(y.pLinear)) == (2, 2, True)
 
 
 def test_extract_preserves_attributes(tmp_path):
@@ -225,6 +281,13 @@ def test_compare_rejects_disjoint_data_windows(tmp_path):
     a = write_rgb(tmp_path / "a.exr", header={"dataWindow": window(0, 0, 7, 3), "displayWindow": window(0, 0, 7, 3)})
     b = write_rgb(tmp_path / "b.exr", header={"dataWindow": window(100, 100, 107, 103), "displayWindow": window(0, 0, 7, 3)})
     assert "dataWindow mismatch" in EXR.compare_channels(a, b)["channel_diffs"]["error"]
+
+
+def test_compare_rejects_different_sampling(tmp_path):
+    a = write_subsampled(tmp_path / "a.exr", sampling=2)
+    b = write_subsampled(tmp_path / "b.exr", sampling=1)
+    diff = EXR.compare_channels(a, b)["channel_diffs"]["Y"]
+    assert diff["identical"] is False and "Sampling differs" in diff["error"]
 
 
 def test_compare_rejects_channel_in_one_file_only(tmp_path):
@@ -315,6 +378,7 @@ def test_video_skips_mismatched_frame(tmp_path):
     out = tmp_path / "out.mp4"
     result = VIDEO.exr_sequence_to_video(str(tmp_path), str(out))
     assert result["frames"] == 2
+    assert result["frame_error_count"] == 1
     assert any("f.2.exr" in e for e in result["frame_errors"])
     assert len(decode_rgb(out)) == 2
 
@@ -353,6 +417,35 @@ def test_video_survives_verbose_ffmpeg(tmp_path, monkeypatch):
         write_rgb(tmp_path / f"f.{n}.exr", h=16, w=16)
     result = VIDEO.exr_sequence_to_video(str(tmp_path), str(tmp_path / "o.mp4"))
     assert result["frames"] == 200
+
+
+def test_video_staging_file_removed_when_publish_fails(tmp_path, monkeypatch):
+    write_rgb(tmp_path / "f.1.exr", h=16, w=16)
+
+    def fail_replace(src, dst):
+        raise PermissionError("output locked")
+
+    monkeypatch.setattr(exr_video_writer.os, "replace", fail_replace)
+    with pytest.raises(PermissionError):
+        VIDEO.exr_sequence_to_video(str(tmp_path), str(tmp_path / "o.mp4"))
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["f.1.exr"]
+
+
+def test_video_accepts_layer_name(tmp_path):
+    channels = {f"beauty.{c}": np.full((16, 16), 0.5, np.float32) for c in "RGBA"}
+    OpenEXR.File(scanline(), channels).write(str(tmp_path / "f.1.exr"))
+    result = VIDEO.exr_sequence_to_video(str(tmp_path), str(tmp_path / "o.mov"), codec="prores_4444", channels=["beauty"])
+    assert result["channels"] == ["beauty.R", "beauty.G", "beauty.B", "beauty.A"]
+    assert "error" in VIDEO.exr_sequence_to_video(str(tmp_path), str(tmp_path / "o2.mp4"), channels=["nolayer"])
+
+
+def test_video_rejects_subsampled_channel(tmp_path):
+    win = window(0, 0, 15, 15)
+    chans = {c: OpenEXR.Channel(c, np.ones((8, 8), np.float32), 2, 2) for c in "RGB"}
+    OpenEXR.File([OpenEXR.Part({**scanline(), "dataWindow": win, "displayWindow": win}, chans, "p")]).write(
+        str(tmp_path / "f.1.exr")
+    )
+    assert "Subsampled" in VIDEO.exr_sequence_to_video(str(tmp_path), str(tmp_path / "o.mp4"))["error"]
 
 
 def test_video_rejects_wrong_channel_count(tmp_path):
@@ -411,7 +504,10 @@ def test_tx_stats_json_is_strict(tmp_path):
     OpenEXR.File(scanline(), {"Z": px}).write(str(src))
     tx = tmp_path / "n.tx"
     assert oiio.ImageBufAlgo.make_texture(oiio.MakeTxTexture, str(src), str(tx), oiio.ImageSpec())
-    json.dumps(TX.get_pixel_stats(str(tx), ignore_nan=False), allow_nan=False)
+    result = TX.get_pixel_stats(str(tx), ignore_nan=False)
+    [z] = result["stats"].values()  # maketx renames a lone channel, so take the only one
+    assert "error" not in z and z["inf_count"] == 1
+    json.dumps(result, allow_nan=False)
 
 
 def test_dpx_orientation_names():

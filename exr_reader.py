@@ -396,6 +396,16 @@ class ExrReader:
             channel_diffs = {"error": "Cannot compare a deep part with a flat part"}
         else:
             for ch_name in compare_list:
+                ca, cb = pa.channels[ch_name], pb.channels[ch_name]
+                if (ca.xSampling, ca.ySampling) != (cb.xSampling, cb.ySampling):
+                    channel_diffs[ch_name] = {
+                        "error": (
+                            f"Sampling differs: ({ca.xSampling}, {ca.ySampling})"
+                            f" vs ({cb.xSampling}, {cb.ySampling})"
+                        ),
+                        "identical": False,
+                    }
+                    continue
                 if _is_deep(pa) and not np.array_equal(
                     _deep_sample_counts(pa, ch_name), _deep_sample_counts(pb, ch_name)
                 ):
@@ -538,7 +548,11 @@ class ExrReader:
         tiles = out.get("tiles")
         if tiles is not None and tiles.mode != OpenEXR.LevelMode.ONE_LEVEL:
             # Only level 0 pixels are read, so the output cannot carry MIP/RIP levels.
-            out["tiles"] = OpenEXR.TileDescription(tiles.xSize, tiles.ySize, OpenEXR.LevelMode.ONE_LEVEL)
+            one_level = OpenEXR.TileDescription()
+            one_level.xSize = tiles.xSize
+            one_level.ySize = tiles.ySize
+            one_level.mode = OpenEXR.LevelMode.ONE_LEVEL
+            out["tiles"] = one_level
         return out
 
     def extract_part(
