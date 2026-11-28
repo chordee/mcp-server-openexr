@@ -1,8 +1,8 @@
 """Convert EXR sequences to video using the bundled ffmpeg binary from imageio-ffmpeg."""
 
-import contextlib
 import fnmatch
 import os
+import shutil
 import subprocess
 import tempfile
 from typing import Any
@@ -56,16 +56,22 @@ def _resolve_channels(
         names, alpha = list(requested), None
     elif len(requested) == 1:
         packed = requested[0]
-        letters = next(
-            (s for s in ("RGBA", "rgba", "RGB", "rgb") if packed.endswith(s)), None
+        candidates = []
+        suffix = next((s for s in ("RGBA", "rgba", "RGB", "rgb") if packed.endswith(s)), None)
+        if suffix:
+            candidates.append((packed[: -len(suffix)], suffix))
+        # A layer named e.g. 'lookRGB' also ends in RGB, so the bare-layer reading is always a fallback.
+        layer = packed + "."
+        candidates.append((layer, "RGBA" if layer + "A" in available else "RGB"))
+
+        def expand(prefix: str, letters: str) -> tuple[list[str], str | None]:
+            return [prefix + c for c in letters[:3]], (prefix + letters[3] if len(letters) == 4 else None)
+
+        expanded = [expand(p, letters) for p, letters in candidates]
+        names, alpha = next(
+            (e for e in expanded if all(n in available for n in e[0] + ([e[1]] if e[1] else []))),
+            expanded[0],
         )
-        if letters is None:
-            prefix = packed + "."
-            letters = "RGBA" if prefix + "A" in available else "RGB"
-        else:
-            prefix = packed[: -len(letters)]
-        names = [prefix + c for c in letters[:3]]
-        alpha = prefix + letters[3] if len(letters) == 4 else None
     else:
         return None, f"channels must be 3 names or 1 packed RGB/RGBA or layer name, got {len(requested)}"
 
@@ -213,6 +219,8 @@ class ExrVideoWriter:
             if resolved is None:
                 return {"error": err}
             rgb_names, alpha_name = resolved
+            if codec != "prores_4444":
+                alpha_name = None
             subsampled = [
                 c.name for c in h0["channels"]
                 if c.name in rgb_names + [alpha_name] and (c.xSampling != 1 or c.ySampling != 1)
@@ -224,13 +232,14 @@ class ExrVideoWriter:
         except Exception as e:
             return {"error": f"Failed to read first frame '{sorted_files[0]}': {e}"}
 
-        alpha_name = alpha_name if codec == "prores_4444" else None
         use_alpha = alpha_name is not None
         if codec == "prores_4444" and alpha_name is None and channels is None:
             notes.append("no alpha channel found; encoding without alpha")
 
         if codec in _EVEN_DIM_CODECS:
-            enc_W, enc_H = W - (W % 2), H - (H % 2)
+            # Crop odd sizes to even, except 1 px: the scale filter below then produces a valid size.
+            enc_W = W - (W % 2) if W > 1 else W
+            enc_H = H - (H % 2) if H > 1 else H
         else:
             enc_W, enc_H = W, H
 
@@ -246,6 +255,8 @@ class ExrVideoWriter:
 
         if enc_W != W or enc_H != H:
             notes.append(f"input cropped to {enc_W}x{enc_H} (even dimensions required)")
+        if (out_W, out_H) != (round(enc_W * scale), round(enc_H * scale)) and min(enc_W, enc_H) == 1:
+            notes.append(f"output scaled to {out_W}x{out_H} (encoder minimum is 2 px)")
         if out_W != round(enc_W * scale) or out_H != round(enc_H * scale):
             notes.append(f"output adjusted to {out_W}x{out_H} (even dimensions required)")
 
@@ -255,12 +266,11 @@ class ExrVideoWriter:
         if effective_crf is not None:
             codec_args += ["-crf", str(effective_crf)]
 
-        # A unique staging file per call, beside the output so os.replace stays on one filesystem.
-        # It keeps the output extension because ffmpeg picks the container from it.
-        fd, partial_path = tempfile.mkstemp(
-            prefix=f".{os.path.basename(output_path)}.", suffix=os.path.splitext(output_path)[1], dir=out_dir
-        )
-        os.close(fd)
+        # A private staging directory per call, beside the output so os.replace stays on one
+        # filesystem. ffmpeg creates the file itself, so it gets normal permissions, and the short
+        # name keeps the output extension because ffmpeg picks the container from it.
+        staging_dir = tempfile.mkdtemp(prefix=".exr2video-", dir=out_dir)
+        partial_path = os.path.join(staging_dir, "out" + os.path.splitext(output_path)[1])
         try:
             ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
             cmd = [
@@ -360,5 +370,4 @@ class ExrVideoWriter:
                 result["frame_error_count"] = len(frame_errors)
             return result
         finally:
-            with contextlib.suppress(OSError):
-                os.remove(partial_path)
+            shutil.rmtree(staging_dir, ignore_errors=True)

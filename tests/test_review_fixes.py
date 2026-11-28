@@ -439,6 +439,45 @@ def test_video_accepts_layer_name(tmp_path):
     assert "error" in VIDEO.exr_sequence_to_video(str(tmp_path), str(tmp_path / "o2.mp4"), channels=["nolayer"])
 
 
+def test_video_accepts_layer_name_ending_in_rgb(tmp_path):
+    channels = {f"lookRGB.{c}": np.full((16, 16), 0.5, np.float32) for c in "RGB"}
+    OpenEXR.File(scanline(), channels).write(str(tmp_path / "f.1.exr"))
+    result = VIDEO.exr_sequence_to_video(str(tmp_path), str(tmp_path / "o.mp4"), channels=["lookRGB"])
+    assert result["channels"] == ["lookRGB.R", "lookRGB.G", "lookRGB.B"]
+
+
+def test_video_one_pixel_display_window(tmp_path):
+    write_rgb(
+        tmp_path / "f.1.exr", h=8, w=2,
+        header={"dataWindow": window(0, 0, 1, 7), "displayWindow": window(0, 0, 0, 7)},
+    )
+    out = tmp_path / "o.mp4"
+    result = VIDEO.exr_sequence_to_video(str(tmp_path), str(out))
+    assert "error" not in result, result
+    assert result["output_resolution"] == "2x8"
+    assert len(decode_rgb(out)) == 1
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+def test_video_output_has_normal_permissions(tmp_path):
+    write_rgb(tmp_path / "f.1.exr", h=16, w=16)
+    old = os.umask(0o022)
+    try:
+        VIDEO.exr_sequence_to_video(str(tmp_path), str(tmp_path / "o.mp4"))
+    finally:
+        os.umask(old)
+    assert (tmp_path / "o.mp4").stat().st_mode & 0o777 == 0o644
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows MAX_PATH limits the full path, not the name")
+def test_video_long_output_name(tmp_path):
+    write_rgb(tmp_path / "f.1.exr", h=16, w=16)
+    name = "x" * (255 - len(".mp4")) + ".mp4"  # the longest name ext4 allows
+    result = VIDEO.exr_sequence_to_video(str(tmp_path), str(tmp_path / name))
+    assert "error" not in result, result
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["f.1.exr", name]
+
+
 def test_video_rejects_subsampled_channel(tmp_path):
     win = window(0, 0, 15, 15)
     chans = {c: OpenEXR.Channel(c, np.ones((8, 8), np.float32), 2, 2) for c in "RGB"}
