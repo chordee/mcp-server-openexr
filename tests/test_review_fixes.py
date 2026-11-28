@@ -62,7 +62,8 @@ def write_deep(path, value=1.0):
 
 
 def video_info(path):
-    proc = subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-i", str(path)], capture_output=True, text=True)
+    # ffmpeg exits non-zero when given no output file; only its stream report is wanted.
+    proc = subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-i", str(path)], capture_output=True, text=True, check=False)
     return proc.stderr
 
 
@@ -170,7 +171,8 @@ def test_extract_cleans_up_on_failure(tmp_path, monkeypatch):
     src = write_multipart(tmp_path / "mp.exr")
 
     def boom(self, path):
-        open(path, "wb").write(b"partial")
+        with open(path, "wb") as fh:
+            fh.write(b"partial")
         raise RuntimeError("disk full")
 
     monkeypatch.setattr(OpenEXR.File, "write", boom)

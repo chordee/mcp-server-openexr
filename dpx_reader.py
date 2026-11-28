@@ -1,11 +1,13 @@
 """Business logic layer for reading DPX files via OpenImageIO."""
 
 import os
+from typing import Any
+
 import OpenImageIO as oiio
 
+from dpx_types import is_log_transfer, orientation_to_str, serialize_metadata_value
 from image_common import channel_stats
-from tx_types import typedesc_to_str
-from dpx_types import serialize_metadata_value, orientation_to_str, is_log_transfer
+from tx_types import open_input, typedesc_to_str
 
 _FLOAT_BASETYPES = (oiio.FLOAT, oiio.HALF, oiio.DOUBLE)
 
@@ -28,7 +30,7 @@ class DpxReader:
 
     def _open_subimage(self, file_path: str, subimage: int):
         """Return (ImageInput positioned at subimage, None) or (None, error). Caller closes the input."""
-        inp = oiio.ImageInput.open(file_path)
+        inp = open_input(file_path)
         if not inp.seek_subimage(subimage, 0):
             count = self._subimage_count(inp)
             inp.close()
@@ -49,14 +51,14 @@ class DpxReader:
             return {"error": err}
 
         file_size = os.path.getsize(file_path)
-        inp = oiio.ImageInput.open(file_path)
+        inp = open_input(file_path)
         try:
             spec = inp.spec()
             subimage_count = self._subimage_count(inp)
         finally:
             inp.close()
 
-        attribs = {pv.name: pv.value for pv in spec.extra_attribs}
+        attribs: dict[str, Any] = {pv.name: pv.value for pv in spec.extra_attribs}
         orientation_raw = attribs.get("Orientation")
 
         return {

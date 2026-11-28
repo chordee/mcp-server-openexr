@@ -1,11 +1,18 @@
 """Business logic layer for reading TX (OpenImageIO MIP-mapped texture) files."""
 
-import os
 import fnmatch
+import os
+from typing import Any
+
 import OpenImageIO as oiio
 
-from image_common import channel_stats, frame_number, missing_frames, sort_by_frame_number
-from tx_types import typedesc_to_str, serialize_metadata_value
+from image_common import (
+    channel_stats,
+    frame_number,
+    missing_frames,
+    sort_by_frame_number,
+)
+from tx_types import open_input, serialize_metadata_value, typedesc_to_str
 
 
 class TxReader:
@@ -44,7 +51,7 @@ class TxReader:
             return {"error": err}
 
         file_size = os.path.getsize(file_path)
-        inp = oiio.ImageInput.open(file_path)
+        inp = open_input(file_path)
         try:
             mip_specs = self._collect_mip_levels(inp)
             format_name = inp.format_name()
@@ -91,7 +98,7 @@ class TxReader:
         if not ok:
             return {"error": err}
 
-        inp = oiio.ImageInput.open(file_path)
+        inp = open_input(file_path)
         try:
             mip_specs = self._collect_mip_levels(inp)
         finally:
@@ -129,7 +136,7 @@ class TxReader:
         if not ok:
             return {"error": err}
 
-        inp = oiio.ImageInput.open(file_path)
+        inp = open_input(file_path)
         try:
             mip_specs = self._collect_mip_levels(inp)
         finally:
@@ -172,7 +179,7 @@ class TxReader:
         if not ok:
             return {"error": err}
 
-        inp = oiio.ImageInput.open(file_path)
+        inp = open_input(file_path)
         try:
             mip_specs = self._collect_mip_levels(inp)
             if not mip_specs:
@@ -243,7 +250,7 @@ class TxReader:
 
         reference_info = None
         inconsistencies = []
-        files_info = []
+        files_info: list[dict[str, Any]] = []
         unreadable = []
 
         for fname in scanned_files:
@@ -267,7 +274,7 @@ class TxReader:
                     mip_count += 1
                     level += 1
 
-                info = {
+                info: dict[str, Any] = {
                     "filename": fname,
                     "width": spec.width,
                     "height": spec.height,

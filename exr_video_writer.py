@@ -4,6 +4,7 @@ import fnmatch
 import os
 import subprocess
 import tempfile
+from typing import Any
 
 import imageio_ffmpeg
 import numpy as np
@@ -202,7 +203,7 @@ class ExrVideoWriter:
                 return {"error": f"part_index {part_index} out of range (file has {len(f0.parts)} parts)"}
             h0 = f0.parts[part_index].header
             resolved, err = _resolve_channels({c.name for c in h0["channels"]}, channels)
-            if err:
+            if resolved is None:
                 return {"error": err}
             rgb_names, alpha_name = resolved
             (wx0, wy0), (wx1, wy1) = h0["displayWindow"]
@@ -210,7 +211,8 @@ class ExrVideoWriter:
         except Exception as e:
             return {"error": f"Failed to read first frame '{sorted_files[0]}': {e}"}
 
-        use_alpha = codec == "prores_4444" and alpha_name is not None
+        alpha_name = alpha_name if codec == "prores_4444" else None
+        use_alpha = alpha_name is not None
         if codec == "prores_4444" and alpha_name is None and channels is None:
             notes.append("no alpha channel found; encoding without alpha")
 
@@ -263,6 +265,8 @@ class ExrVideoWriter:
         # stderr goes to a file: a pipe left unread until the end can fill and deadlock ffmpeg.
         with tempfile.TemporaryFile() as stderr_file:
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=stderr_file)
+            stdin = proc.stdin
+            assert stdin is not None
             try:
                 for fname in sorted_files:
                     fpath = os.path.join(directory, fname)
@@ -276,7 +280,7 @@ class ExrVideoWriter:
                             continue
                         rgb = np.stack([_display_canvas(part, n) for n in rgb_names], axis=-1)
                         frame = _color_pipeline(rgb, input_colorspace, output_colorspace, tonemap, exposure)
-                        if use_alpha:
+                        if alpha_name is not None:
                             alpha = np.clip(np.nan_to_num(_display_canvas(part, alpha_name)), 0.0, 1.0)
                             frame = np.concatenate(
                                 [frame, (alpha * 255.0).round().astype(np.uint8)[..., None]], axis=-1
@@ -286,14 +290,14 @@ class ExrVideoWriter:
                         continue
 
                     try:
-                        proc.stdin.write(np.ascontiguousarray(frame[:enc_H, :enc_W]).tobytes())
+                        stdin.write(np.ascontiguousarray(frame[:enc_H, :enc_W]).tobytes())
                     except OSError:
                         pipe_broken = True
                         break
                     frames_written += 1
 
                 try:
-                    proc.stdin.close()
+                    stdin.close()
                 except OSError:
                     pipe_broken = True
                 proc.wait()
@@ -308,7 +312,7 @@ class ExrVideoWriter:
         if proc.returncode != 0 or pipe_broken or frames_written == 0:
             if os.path.exists(partial_path):
                 os.remove(partial_path)
-            result = {
+            result: dict[str, Any] = {
                 "error": "ffmpeg encoding failed" if proc.returncode != 0 or pipe_broken else "No frames could be encoded",
                 "stderr": stderr_text[-2000:],
             }

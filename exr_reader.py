@@ -1,13 +1,20 @@
 """Business logic layer for reading and writing OpenEXR files."""
 
+import fnmatch
 import os
 import shutil
-import fnmatch
+from typing import Any
+
 import numpy as np
 import OpenEXR
 
 from exr_types import compression_to_str, pixel_type_to_str, storage_type_to_str
-from image_common import channel_stats, frame_number, missing_frames, sort_by_frame_number
+from image_common import (
+    channel_stats,
+    frame_number,
+    missing_frames,
+    sort_by_frame_number,
+)
 
 _DEEP_STORAGE = (OpenEXR.Storage.deepscanline, OpenEXR.Storage.deeptile)
 
@@ -225,7 +232,7 @@ class ExrReader:
                 continue
             stats[ch_name] = channel_stats(_samples(p, ch_name), ignore_nan)
 
-        result = {
+        result: dict[str, Any] = {
             "file_path": file_path,
             "part_index": part_index,
             "part_name": p.name(),
@@ -268,7 +275,7 @@ class ExrReader:
         # Use the first file as reference for consistency checks
         reference_info = None
         inconsistencies = []
-        files_info = []
+        files_info: list[dict[str, Any]] = []
         unreadable = []
 
         for fname in scanned_files:
@@ -281,7 +288,7 @@ class ExrReader:
                     continue
                 p = parts[0]
                 width, height = _window_size(p.header)
-                info = {
+                info: dict[str, Any] = {
                     "filename": fname,
                     "width": width,
                     "height": height,
@@ -378,7 +385,7 @@ class ExrReader:
         window_b = _window(pb.header)
         size_match = size_a == size_b
 
-        channel_diffs = {}
+        channel_diffs: dict[str, Any] = {}
         if window_a != window_b:
             channel_diffs = {
                 "error": (
@@ -471,7 +478,7 @@ class ExrReader:
                     "error": f"Channels not found in any part: {missing}. Available: {sorted(all_names)}",
                 }
 
-        result = {
+        result: dict[str, Any] = {
             "file_path": file_path,
             "valid": True,
             "part_count": len(parts),
@@ -514,13 +521,13 @@ class ExrReader:
     # Header keys to carry over when extracting a part.
     # Renderer-specific metadata (husk:*, render times, camera matrices, etc.)
     # is intentionally omitted — the source file retains the full record.
-    _EXTRACT_HEADER_KEYS = {
+    _EXTRACT_HEADER_KEYS = frozenset({
         "dataWindow", "displayWindow", "pixelAspectRatio",
         "screenWindowCenter", "screenWindowWidth", "lineOrder",
         "compression", "type", "name", "tiles", "chromaticities",
         "oiio:ColorSpace", "output_colorspace", "typeSemantics",
         "frame", "FramesPerSecond",
-    }
+    })
 
     def _essential_header(self, header: dict) -> dict:
         return self._single_level({k: v for k, v in header.items() if k in self._EXTRACT_HEADER_KEYS})

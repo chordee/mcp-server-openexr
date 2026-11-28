@@ -2,6 +2,8 @@
 
 import math
 import re
+from itertools import pairwise
+from typing import Any
 
 import numpy as np
 
@@ -29,8 +31,8 @@ def missing_frames(frame_numbers: list[int], limit: int = 20) -> tuple[list[int]
     if len(unique) < 2:
         return [], 0
     total = (unique[-1] - unique[0] + 1) - len(unique)
-    sample = []
-    for prev, cur in zip(unique, unique[1:]):
+    sample: list[int] = []
+    for prev, cur in pairwise(unique):
         for f in range(prev + 1, cur):
             if len(sample) >= limit:
                 return sample, total
@@ -55,7 +57,7 @@ def channel_stats(values: np.ndarray, ignore_nan: bool) -> dict:
     else:
         valid = flat
 
-    result = {"pixel_count": int(flat.size), "nan_count": nan_count, "inf_count": inf_count}
+    result: dict[str, Any] = {"pixel_count": int(flat.size), "nan_count": nan_count, "inf_count": inf_count}
     if valid.size == 0:
         result.update({
             "min": None,
