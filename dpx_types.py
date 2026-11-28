@@ -12,12 +12,12 @@ DPX_LOG_TRANSFERS: frozenset[str] = frozenset({
 ORIENTATION_NAMES: dict[int, str] = {
     1: "left to right, top to bottom",
     2: "right to left, top to bottom",
-    3: "left to right, bottom to top",
-    4: "right to left, bottom to top",
+    3: "right to left, bottom to top",
+    4: "left to right, bottom to top",
     5: "top to bottom, left to right",
     6: "top to bottom, right to left",
-    7: "bottom to top, left to right",
-    8: "bottom to top, right to left",
+    7: "bottom to top, right to left",
+    8: "bottom to top, left to right",
 }
 
 

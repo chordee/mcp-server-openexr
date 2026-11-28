@@ -49,6 +49,8 @@ Adjusts an EXR to a target aspect ratio (width/height).
 - **`anchor`**: controls which side stays fixed (default `center`)
   - Width changes (horizontal): `left` · `center` · `right`
   - Height changes (vertical): `top` · `center` · `bottom`
+- Every part of a multi-part EXR gets the same transform (all parts must share one display window)
+- Not supported: deep parts, subsampled channels, and parts whose data window differs from the display window (overscan)
 
 #### `exr_sequence_to_video` details
 
@@ -59,10 +61,13 @@ no external ffmpeg installation required.
 - **`input_colorspace`**: `linear` (Rec.709 linear, default) · `acescg` (AP1 linear) · `srgb` (gamma-encoded)
 - **`output_colorspace`**: `srgb` (display-ready, default) · `linear` (Rec.709 linear) · `acescg` (AP1 linear)
 - **`tonemap`**: `none` (clamp, default) · `reinhard` (soft roll-off, useful when source has HDR values > 1)
-- **`crf`**: CRF quality for h264/h265 (0–51, lower = better; defaults: h264=18, h265=20). Ignored for ProRes.
+- **`crf`**: CRF quality for h264/h265 (0–51, lower = better; defaults: h264=18, h265=20). Ignored for ProRes, with a note in the result.
 - **`exposure`**: Multiplier applied before tone mapping (default `1.0`)
 - **`scale`**: Output resolution scale, e.g. `0.5` = 50% (default `1.0`)
-- **`channels`**: null = auto-detect (`R`/`G`/`B` or packed `RGBA`); or specify explicitly e.g. `["beauty.R","beauty.G","beauty.B"]`
+- **`channels`**: null = auto-detect (`R`/`G`/`B`, plus `A` for ProRes 4444 alpha); or 3 names e.g. `["beauty.R","beauty.G","beauty.B"]`; or 1 packed name e.g. `["beauty.RGBA"]`
+
+Frames are rendered at their display window size. Frames whose size differs from the first frame are skipped
+and listed in `frame_errors`. An existing output file is replaced only after ffmpeg succeeds.
 
 Typical usage:
 
@@ -92,9 +97,15 @@ digital intermediate (DI), and VFX pipelines. Supports 8-, 10-, 12-, and 16-bit 
 
 | Tool | Description |
 | ---- | ----------- |
-| `get_dpx_info` | Resolution, channel list, pixel format, bit depth, and color space |
-| `get_dpx_header` | Full DPX header metadata including film/TV-specific fields |
-| `get_dpx_pixel_stats` | Pixel stats: min/max/mean, percentiles, NaN/Inf counts |
+| `get_dpx_info` | Resolution, image element count, channel list, pixel format, bit depth, and color space |
+| `get_dpx_header` | Full DPX header metadata including film/TV-specific fields; `subimage` selects the image element |
+| `get_dpx_pixel_stats` | Pixel stats: min/max/mean, percentiles, NaN/Inf counts; `subimage` selects the image element |
+
+## Tests
+
+```bash
+uv run pytest
+```
 
 ## Claude Desktop Configuration
 
