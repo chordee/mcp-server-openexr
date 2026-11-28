@@ -1,8 +1,9 @@
 """Business logic layer for reading and writing OpenEXR files."""
 
-import fnmatch
+import math
 import os
 import shutil
+import tempfile
 from typing import Any
 
 import numpy as np
@@ -11,9 +12,10 @@ import OpenEXR
 from exr_types import compression_to_str, pixel_type_to_str, storage_type_to_str
 from image_common import (
     channel_stats,
+    find_sequence_files,
     frame_number,
     missing_frames,
-    sort_by_frame_number,
+    sequence_preflight,
 )
 
 _DEEP_STORAGE = (OpenEXR.Storage.deepscanline, OpenEXR.Storage.deeptile)
@@ -248,21 +250,23 @@ class ExrReader:
         directory: str,
         pattern: str = "*.exr",
         max_files: int = 50,
+        fps: float = 24.0,
     ) -> dict:
         """Scan a directory for an EXR sequence and check consistency across frames."""
         if not os.path.isdir(directory):
             return {"error": f"Directory not found: {directory}"}
+        if not math.isfinite(fps) or fps <= 0:
+            return {"error": "fps must be finite and greater than 0"}
 
-        all_files = sort_by_frame_number([
-            f for f in os.listdir(directory)
-            if fnmatch.fnmatch(f.lower(), pattern.lower())
-        ])
+        all_files = find_sequence_files(directory, pattern)
+        preflight = sequence_preflight(all_files, fps)
 
         if not all_files:
             return {
                 "directory": directory,
                 "pattern": pattern,
                 "file_count": 0,
+                "preflight": preflight,
                 "files": [],
                 "message": "No matching EXR files found",
             }
@@ -330,7 +334,11 @@ class ExrReader:
                 "missing_count": missing_count,
             },
             "reference_info": reference_info,
-            "is_consistent": not inconsistencies and not unreadable,
+            "is_consistent": (
+                not inconsistencies and not unreadable
+                and preflight["group_count"] == 1 and preflight["duplicate_count"] == 0
+            ),
+            "preflight": preflight,
             "inconsistencies": inconsistencies,
             "unreadable_files": unreadable,
             "files": files_info,
@@ -535,16 +543,13 @@ class ExrReader:
         "dataWindow", "displayWindow", "pixelAspectRatio",
         "screenWindowCenter", "screenWindowWidth", "lineOrder",
         "compression", "type", "name", "tiles", "chromaticities",
+        "colorInteropID", "whiteLuminance", "adoptedNeutral", "multiView", "view",
         "oiio:ColorSpace", "output_colorspace", "typeSemantics",
-        "frame", "FramesPerSecond",
+        "frame", "framesPerSecond", "FramesPerSecond",
     })
 
-    def _essential_header(self, header: dict) -> dict:
-        return self._single_level({k: v for k, v in header.items() if k in self._EXTRACT_HEADER_KEYS})
-
-    @staticmethod
-    def _single_level(header: dict) -> dict:
-        out = dict(header)
+    def _essential_header(self, header: dict) -> tuple[dict, bool]:
+        out = {k: v for k, v in header.items() if k in self._EXTRACT_HEADER_KEYS}
         tiles = out.get("tiles")
         if tiles is not None and tiles.mode != OpenEXR.LevelMode.ONE_LEVEL:
             # Only level 0 pixels are read, so the output cannot carry MIP/RIP levels.
@@ -553,7 +558,8 @@ class ExrReader:
             one_level.ySize = tiles.ySize
             one_level.mode = OpenEXR.LevelMode.ONE_LEVEL
             out["tiles"] = one_level
-        return out
+            return out, True
+        return out, False
 
     def extract_part(
         self,
@@ -600,7 +606,7 @@ class ExrReader:
         if os.path.exists(output_dir):
             return {"error": f"Output directory already exists: {output_dir}"}
 
-        header = self._essential_header(src_part.header)
+        header, discarded_tile_levels = self._essential_header(src_part.header)
 
         os.makedirs(output_dir)
         try:
@@ -620,6 +626,7 @@ class ExrReader:
             "channels": list(src_part.channels.keys()),
             "width": width,
             "height": height,
+            "discarded_tile_levels": discarded_tile_levels,
             "file_size_bytes": os.path.getsize(output_path),
         }
 
@@ -721,8 +728,11 @@ class ExrReader:
             np.array([new_W - 1, new_H - 1], dtype=np.int32),
         )
         out_parts = []
-        for p in parts:
-            header = self._essential_header(p.header)
+        parts_with_discarded_tile_levels = []
+        for i, p in enumerate(parts):
+            header, discarded_tile_levels = self._essential_header(p.header)
+            if discarded_tile_levels:
+                parts_with_discarded_tile_levels.append(i)
             header["dataWindow"] = new_window
             header["displayWindow"] = new_window
             channels = {
@@ -736,7 +746,11 @@ class ExrReader:
             os.makedirs(output_dir, exist_ok=True)
 
         try:
-            OpenEXR.File(out_parts).write(output_path)
+            with tempfile.TemporaryDirectory(prefix=".reframe-", dir=output_dir) as staging_dir:
+                staged = os.path.join(staging_dir, "out.exr")
+                OpenEXR.File(out_parts).write(staged)
+                file_size_bytes = os.path.getsize(staged)
+                os.replace(staged, output_path)
         except Exception as e:
             return {"error": f"Failed to write EXR: {e}"}
 
@@ -753,6 +767,7 @@ class ExrReader:
             "new_ratio": round(new_W / new_H, 6),
             "target_ratio": target_ratio,
             "part_count": len(out_parts),
+            "parts_with_discarded_tile_levels": parts_with_discarded_tile_levels,
             "channels": {p.name() or str(i): list(p.channels.keys()) for i, p in enumerate(parts)},
-            "file_size_bytes": os.path.getsize(output_path),
+            "file_size_bytes": file_size_bytes,
         }

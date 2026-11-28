@@ -1,6 +1,5 @@
 """Business logic layer for reading TX (OpenImageIO MIP-mapped texture) files."""
 
-import fnmatch
 import os
 from typing import Any
 
@@ -8,9 +7,10 @@ import OpenImageIO as oiio
 
 from image_common import (
     channel_stats,
+    find_sequence_files,
     frame_number,
     missing_frames,
-    sort_by_frame_number,
+    sequence_preflight,
 )
 from tx_types import open_input, serialize_metadata_value, typedesc_to_str
 
@@ -229,16 +229,15 @@ class TxReader:
         if not os.path.isdir(directory):
             return {"error": f"Directory not found: {directory}"}
 
-        all_files = sort_by_frame_number([
-            f for f in os.listdir(directory)
-            if fnmatch.fnmatch(f.lower(), pattern.lower())
-        ])
+        all_files = find_sequence_files(directory, pattern)
+        preflight = sequence_preflight(all_files)
 
         if not all_files:
             return {
                 "directory": directory,
                 "pattern": pattern,
                 "file_count": 0,
+                "preflight": preflight,
                 "files": [],
                 "message": "No matching TX files found",
             }
@@ -340,7 +339,11 @@ class TxReader:
                 "missing_count": missing_count,
             },
             "reference_info": reference_info,
-            "is_consistent": not inconsistencies and not unreadable,
+            "is_consistent": (
+                not inconsistencies and not unreadable
+                and preflight["group_count"] == 1 and preflight["duplicate_count"] == 0
+            ),
+            "preflight": preflight,
             "inconsistencies": inconsistencies,
             "unreadable_files": unreadable,
             "files": files_info,

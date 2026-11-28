@@ -33,7 +33,7 @@ uv run main.py
 | `get_exr_header` | Full header attributes including custom metadata |
 | `get_exr_channels` | Channel pixel type (HALF/FLOAT/UINT) and sampling |
 | `get_exr_pixel_stats` | Pixel stats: min/max/mean, percentiles, NaN/Inf |
-| `get_exr_sequence_info` | Scan EXR sequences, detect missing frames |
+| `get_exr_sequence_info` | Inspect EXR sequences, missing and duplicate frames, and estimated video duration |
 | `compare_exr_channels` | Compare channel differences between two EXR files |
 | `check_exr_validity` | Validate EXR integrity and detect NaN/Inf pixels |
 | `extract_exr_part` | Extract one part into a new single-part EXR file |
@@ -50,6 +50,9 @@ Adjusts an EXR to a target aspect ratio (width/height).
   - Width changes (horizontal): `left` · `center` · `right`
   - Height changes (vertical): `top` · `center` · `bottom`
 - Every part of a multi-part EXR gets the same transform (all parts must share one display window)
+- Calls using the old `part_index` parameter must remove it before retrying
+- The destination is replaced after the new EXR is written successfully
+- Reframe and part extraction preserve color space, view and frame rate metadata. For tiled EXRs they write level 0 and report whether lower tile levels were discarded.
 - Not supported: deep parts, subsampled channels, and parts whose data window differs from the display window (overscan)
 
 #### `exr_sequence_to_video` details
@@ -59,15 +62,26 @@ no external ffmpeg installation required.
 
 - **`codec`**: `h264` (.mp4) · `h265` (.mp4) · `prores_hq` (.mov) · `prores_4444` (.mov)
 - **`input_colorspace`**: `linear` (Rec.709 linear, default) · `acescg` (AP1 linear) · `srgb` (gamma-encoded)
-- **`output_colorspace`**: `srgb` (display-ready, default) · `linear` (Rec.709 linear) · `acescg` (AP1 linear)
+- **`output_colorspace`**: `srgb` (default) · `linear` (Rec.709 linear) · `acescg` (AP1 linear). This controls the RGB conversion. FFmpeg color tags are not set explicitly.
 - **`tonemap`**: `none` (clamp, default) · `reinhard` (soft roll-off, useful when source has HDR values > 1)
 - **`crf`**: CRF quality for h264/h265 (0–51, lower = better; defaults: h264=18, h265=20). Ignored for ProRes, with a note in the result.
 - **`exposure`**: Multiplier applied before tone mapping (default `1.0`)
 - **`scale`**: Output resolution scale, e.g. `0.5` = 50% (default `1.0`)
 - **`channels`**: null = auto-detect (`R`/`G`/`B`, plus `A` for ProRes 4444 alpha); or 3 names e.g. `["beauty.R","beauty.G","beauty.B"]`; or 1 packed name e.g. `["beauty.RGBA"]`
 
-Frames are rendered at their display window size. Frames whose size differs from the first frame are skipped
-and listed in `frame_errors`. An existing output file is replaced only after ffmpeg succeeds.
+Use `get_exr_sequence_info` with the same pattern and `fps` to preview the groups, duplicate numbers and gaps.
+The `preflight` summary uses all matching filenames. `max_files` limits the header scan.
+Filename groups are defined by the text before and after the last number in the stem. The summary lists up to
+20 groups, with up to 20 missing and duplicate numbers per group and separate totals.
+
+Video export requires one group with unique frame numbers. Missing frames are skipped. Preflight reports the
+estimated duration from the matched files and the duration of the full frame range for comparison. Frames
+are rendered at their display window size. Frames that fail to render are skipped and listed in `frame_errors`.
+The result includes the encoded duration. FFmpeg must succeed before replacing an existing output. Cancelling
+before that replacement stops the encoder and discards its staged output.
+
+The conversion is intended for review proxies. RGB is clamped to 0–1 and quantized to 8-bit before encoding,
+including when the selected codec uses a higher bit-depth pixel format.
 
 Typical usage:
 
@@ -75,7 +89,7 @@ Typical usage:
 | ---------- | ------ | -------- |
 | ACEScg render | sRGB review (mp4) | `input_colorspace='acescg'`, `output_colorspace='srgb'` |
 | Linear render | sRGB review (mp4) | `input_colorspace='linear'`, `output_colorspace='srgb'` |
-| ACEScg render | ACEScg editorial (ProRes) | `input_colorspace='acescg'`, `output_colorspace='acescg'`, `codec='prores_hq'` |
+| ACEScg render | sRGB review proxy (ProRes) | `input_colorspace='acescg'`, `output_colorspace='srgb'`, `codec='prores_hq'` |
 
 ### TX (MIP-mapped textures)
 
@@ -88,7 +102,7 @@ used in RenderMan and Arnold rendering pipelines.
 | `get_tx_header` | Full metadata for a given MIP level |
 | `get_tx_channels` | Channel names, pixel types, and tiling info |
 | `get_tx_pixel_stats` | Pixel stats per channel; use a higher `mip_level` for fast approximate stats on large textures |
-| `get_tx_sequence_info` | Scan TX sequences, detect missing frames and inconsistencies |
+| `get_tx_sequence_info` | Inspect TX sequences, missing and duplicate frames, and inconsistencies |
 
 ### DPX
 

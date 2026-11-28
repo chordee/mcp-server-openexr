@@ -1,16 +1,24 @@
+import asyncio
 import json
 import os
 import re
 import subprocess
+import sys
 import tracemalloc
+from concurrent.futures import ThreadPoolExecutor
+from fractions import Fraction
+from pathlib import Path
+from threading import Event, Lock
 
 import imageio_ffmpeg
 import numpy as np
 import OpenEXR
 import OpenImageIO as oiio
 import pytest
+from mcp import Client, StdioServerParameters, stdio_client
 
 import exr_video_writer
+import main
 from dpx_reader import DpxReader
 from dpx_types import orientation_to_str
 from exr_reader import ExrReader
@@ -177,9 +185,69 @@ def test_reframe_mipmapped_input(tmp_path):
     src = write_mipmapped(tmp_path / "mip.exr")
     reframed = EXR.reframe(src, str(tmp_path / "r.exr"), 1.0, "crop")
     assert "error" not in reframed, reframed
+    assert reframed["parts_with_discarded_tile_levels"] == [0]
     out = OpenEXR.File(str(tmp_path / "r.exr")).parts[0]
     assert out.type() == OpenEXR.Storage.tiledimage
     assert out.header["tiles"].mode == OpenEXR.LevelMode.ONE_LEVEL
+
+
+def test_reframe_keeps_existing_output_if_write_fails(tmp_path, monkeypatch):
+    src = write_rgb(tmp_path / "src.exr")
+    dst = tmp_path / "dst.exr"
+    write_rgb(dst, value=0.75)
+    original = dst.read_bytes()
+
+    def broken_write(self, path):
+        Path(path).write_bytes(b"partial EXR")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(OpenEXR.File, "write", broken_write)
+    result = EXR.reframe(src, str(dst), target_ratio=1.0)
+    assert "disk full" in result["error"]
+    assert dst.read_bytes() == original
+    assert not list(tmp_path.glob(".reframe-*"))
+
+
+def test_rewrites_preserve_interop_metadata(tmp_path):
+    src = tmp_path / "src.exr"
+    metadata = {
+        "colorInteropID": "lin_ap1_scene",
+        "multiView": ["left", "right"],
+        "framesPerSecond": Fraction(24000, 1001),
+        "whiteLuminance": 120.0,
+    }
+    channels = {name: np.ones((4, 4, 3), np.float32) for name in ("RGB", "right.RGB")}
+    OpenEXR.File([OpenEXR.Part({**scanline(), **metadata}, channels, "stereo")]).write(str(src))
+
+    extraction = EXR.extract_part(str(src), part_name="stereo")
+    reframe = EXR.reframe(str(src), str(tmp_path / "reframed.exr"), target_ratio=2.0)
+
+    for result in (extraction, reframe):
+        assert "error" not in result, result
+        header = OpenEXR.File(result["output_path"], header_only=True).header()
+        assert {name: header[name] for name in metadata} == metadata
+
+
+def test_stdio_reframe_rejects_legacy_part_index(tmp_path):
+    src = write_multipart(tmp_path / "source.exr")
+    dst = tmp_path / "output.exr"
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=[str(Path(main.__file__).resolve())],
+    )
+    arguments = {"input_path": src, "output_path": str(dst), "target_ratio": 2.0}
+
+    async def call_tool():
+        async with Client(stdio_client(params), mode="legacy", read_timeout_seconds=10) as client:
+            legacy = await client.call_tool("reframe_exr", {**arguments, "part_index": 1})
+            assert legacy.is_error
+            assert "omit it to reframe every part" in legacy.content[0].text
+            assert not dst.exists()
+            current = await client.call_tool("reframe_exr", arguments)
+            assert not current.is_error, current
+            assert len(OpenEXR.File(str(dst), header_only=True).parts) == 2
+
+    asyncio.run(call_tool())
 
 
 def test_extract_unnamed_part_is_rejected(tmp_path):
@@ -370,7 +438,130 @@ def test_unreadable_files_break_consistency(tmp_path):
     assert TX.get_sequence_info(str(tmp_path))["is_consistent"] is False
 
 
+def test_scan_preflight_covers_files_beyond_header_limit(tmp_path):
+    for name in ("shot.beauty.1001.exr", "shot.beauty.1003.exr", "shot.mask.1001.exr"):
+        write_rgb(tmp_path / name)
+    scan = EXR.get_sequence_info(str(tmp_path), max_files=1, fps=25)
+    assert scan["scanned_files"] == 1
+    assert not scan["is_consistent"]
+    preflight = scan["preflight"]
+    assert preflight["group_count"] == 2
+    assert [g["name"] for g in preflight["groups"]] == ["shot.beauty.{frame}.exr", "shot.mask.{frame}.exr"]
+    assert preflight["groups"][0]["missing_frames"] == [1002]
+    assert preflight["groups"][0]["estimated_duration_seconds"] == 2 / 25
+    assert preflight["groups"][0]["timeline_duration_seconds"] == 3 / 25
+
+
+def test_tx_scan_reports_duplicate_numbers(tmp_path):
+    texture = tmp_path / "coat.1001.tx"
+    write_mipmapped(texture)
+    (tmp_path / "coat.01001.tx").write_bytes(texture.read_bytes())
+    scan = TX.get_sequence_info(str(tmp_path), max_files=1)
+    assert not scan["is_consistent"]
+    assert scan["preflight"]["group_count"] == 1
+    assert scan["preflight"]["groups"][0]["duplicate_frames"] == [1001]
+
+
 # ---------- video ----------
+
+@pytest.mark.parametrize(("filenames", "message", "group_count", "duplicates"), [
+    (("beauty.1001.exr", "mask.1001.exr"), "multiple sequences", 2, []),
+    (("beauty.001.exr", "beauty.1.exr"), "duplicate frame numbers", 1, [1]),
+])
+def test_video_rejects_ambiguous_sequences(tmp_path, filenames, message, group_count, duplicates):
+    for name in filenames:
+        write_rgb(tmp_path / name)
+    dst = tmp_path / "preview.mp4"
+    dst.write_bytes(b"previous output")
+
+    result = VIDEO.exr_sequence_to_video(str(tmp_path), str(dst))
+    assert message in result["error"]
+    assert result["preflight"]["group_count"] == group_count
+    assert result["preflight"]["groups"][0]["duplicate_frames"] == duplicates
+    assert dst.read_bytes() == b"previous output"
+
+
+def test_video_reports_gap_and_actual_duration(tmp_path):
+    for number in (1001, 1003):
+        write_rgb(tmp_path / f"shot.{number}.exr", h=16, w=16)
+    dst = tmp_path / "preview.mp4"
+    result = VIDEO.exr_sequence_to_video(str(tmp_path), str(dst), fps=25)
+    assert len(decode_rgb(dst)) == result["frames"] == 2
+    assert result["duration_seconds"] == 2 / 25
+    assert result["preflight"]["groups"][0]["missing_frames"] == [1002]
+    assert result["preflight"]["groups"][0]["timeline_duration_seconds"] == 3 / 25
+    assert any("timeline is shortened" in note for note in result["notes"])
+
+
+def test_cancelled_video_stops_encoder_and_keeps_existing_output(tmp_path, monkeypatch):
+    write_rgb(tmp_path / "shot.1001.exr", h=16, w=16)
+    dst = tmp_path / "preview.mp4"
+    dst.write_bytes(b"previous output")
+    encoding = Event()
+    resume = Event()
+    processes = []
+    start = exr_video_writer.VideoCancellation.start
+
+    def record_start(self, cmd, stderr):
+        proc = start(self, cmd, stderr)
+        processes.append(proc)
+        return proc
+
+    def wait_in_frame(*args):
+        encoding.set()
+        assert resume.wait(10)
+        return _color_pipeline(*args)
+
+    monkeypatch.setattr(exr_video_writer.VideoCancellation, "start", record_start)
+    monkeypatch.setattr(exr_video_writer, "_color_pipeline", wait_in_frame)
+
+    async def cancel_conversion():
+        request = asyncio.create_task(main.exr_sequence_to_video(str(tmp_path), str(dst)))
+        try:
+            assert await asyncio.to_thread(encoding.wait, 5)
+            request.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await request
+            assert await asyncio.to_thread(processes[0].wait, 5) != 0
+        finally:
+            resume.set()
+        async with asyncio.timeout(5):
+            while list(tmp_path.glob(".exr2video-*")):
+                await asyncio.sleep(0.01)
+
+    asyncio.run(cancel_conversion())
+    assert dst.read_bytes() == b"previous output"
+
+
+def test_video_cancellation_waits_for_publication_lock(tmp_path, monkeypatch):
+    cancellation = exr_video_writer.VideoCancellation()
+    waiting = Event()
+    lock = Lock()
+
+    class ObservedLock:
+        def __enter__(self):
+            if not lock.acquire(blocking=False):
+                waiting.set()
+                lock.acquire()
+
+        def __exit__(self, *_):
+            lock.release()
+
+    monkeypatch.setattr(cancellation, "_lock", ObservedLock())
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        with lock:
+            result = worker.submit(cancellation.cancel)
+            assert waiting.wait(5)
+            assert not cancellation.cancelled.is_set()
+        result.result(timeout=5)
+
+    staged = tmp_path / "staged.mp4"
+    staged.write_bytes(b"new output")
+    dst = tmp_path / "preview.mp4"
+    dst.write_bytes(b"previous output")
+    assert not cancellation.publish(str(staged), str(dst))
+    assert dst.read_bytes() == b"previous output"
+
 
 def test_video_skips_mismatched_frame(tmp_path):
     for n, size in ((1, 16), (2, 8), (3, 16)):

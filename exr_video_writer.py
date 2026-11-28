@@ -1,17 +1,19 @@
 """Convert EXR sequences to video using the bundled ffmpeg binary from imageio-ffmpeg."""
 
-import fnmatch
+import math
 import os
 import shutil
 import subprocess
 import tempfile
+from contextlib import suppress
+from threading import Event, Lock
 from typing import Any
 
 import imageio_ffmpeg
 import numpy as np
 import OpenEXR
 
-from image_common import sort_by_frame_number
+from image_common import find_sequence_files, sequence_preflight
 
 _CODEC_BASE = {
     "h264":        ["-c:v", "libx264",   "-pix_fmt", "yuv420p"],
@@ -154,6 +156,36 @@ def _color_pipeline(
     return (rgb * 255.0).round().astype(np.uint8)
 
 
+class VideoCancellation:
+    """Stop the encoder on request cancellation and guard the final replacement."""
+
+    def __init__(self) -> None:
+        self.cancelled = Event()
+        self._lock = Lock()
+        self._process: subprocess.Popen[bytes] | None = None
+
+    def cancel(self) -> None:
+        with self._lock:
+            self.cancelled.set()
+            if self._process is not None and self._process.poll() is None:
+                with suppress(ProcessLookupError):
+                    self._process.kill()
+
+    def start(self, cmd: list[str], stderr: int) -> subprocess.Popen[bytes] | None:
+        with self._lock:
+            if self.cancelled.is_set():
+                return None
+            self._process = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=stderr)
+            return self._process
+
+    def publish(self, staged: str, destination: str) -> bool:
+        with self._lock:
+            if self.cancelled.is_set():
+                return False
+            os.replace(staged, destination)
+            return True
+
+
 class ExrVideoWriter:
     def exr_sequence_to_video(
         self,
@@ -170,7 +202,13 @@ class ExrVideoWriter:
         scale: float = 1.0,
         channels: list[str] | None = None,
         part_index: int = 0,
+        *,
+        cancellation: VideoCancellation | None = None,
     ) -> dict:
+        cancellation = cancellation if cancellation is not None else VideoCancellation()
+        if cancellation.cancelled.is_set():
+            return {"error": "Video conversion cancelled"}
+
         if not os.path.isdir(directory):
             return {"error": f"Directory not found: {directory}"}
 
@@ -196,19 +234,24 @@ class ExrVideoWriter:
 
         if scale <= 0:
             return {"error": "scale must be greater than 0"}
+        if not math.isfinite(fps) or fps <= 0:
+            return {"error": "fps must be finite and greater than 0"}
 
         out_dir = os.path.dirname(os.path.abspath(output_path))
         if not os.path.isdir(out_dir):
             return {"error": f"Output directory does not exist: {out_dir}"}
 
-        matched = [
-            f for f in os.listdir(directory)
-            if fnmatch.fnmatch(f.lower(), pattern.lower())
-        ]
-        if not matched:
+        sorted_files = find_sequence_files(directory, pattern)
+        if not sorted_files:
             return {"error": f"No files found matching '{pattern}' in {directory}"}
 
-        sorted_files = sort_by_frame_number(matched)
+        preflight = sequence_preflight(sorted_files, fps)
+        if preflight["group_count"] != 1:
+            return {"error": "Pattern matches multiple sequences; select one with a narrower pattern", "preflight": preflight}
+        if preflight["duplicate_count"]:
+            return {"error": "Sequence contains duplicate frame numbers", "preflight": preflight}
+        if preflight["groups"][0]["missing_count"]:
+            notes.append("Missing frame numbers are skipped; the output timeline is shortened")
 
         try:
             f0 = OpenEXR.File(os.path.join(directory, sorted_files[0]), separate_channels=True, header_only=True)
@@ -291,11 +334,15 @@ class ExrVideoWriter:
 
             # stderr goes to a file: a pipe left unread until the end can fill and deadlock ffmpeg.
             with tempfile.TemporaryFile() as stderr_file:
-                proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=stderr_file)
+                proc = cancellation.start(cmd, stderr_file.fileno())
+                if proc is None:
+                    return {"error": "Video conversion cancelled"}
                 stdin = proc.stdin
                 assert stdin is not None
                 try:
                     for fname in sorted_files:
+                        if cancellation.cancelled.is_set():
+                            break
                         fpath = os.path.join(directory, fname)
                         try:
                             part = OpenEXR.File(fpath, separate_channels=True).parts[part_index]
@@ -333,6 +380,8 @@ class ExrVideoWriter:
                         proc.kill()
                         proc.wait()
 
+                if cancellation.cancelled.is_set():
+                    return {"error": "Video conversion cancelled"}
                 stderr_file.seek(0)
                 stderr_text = stderr_file.read().decode(errors="replace")
 
@@ -346,7 +395,8 @@ class ExrVideoWriter:
                     result["frame_error_count"] = len(frame_errors)
                 return result
 
-            os.replace(partial_path, output_path)
+            if not cancellation.publish(partial_path, output_path):
+                return {"error": "Video conversion cancelled"}
 
             result = {
                 "output_path": output_path,
@@ -354,6 +404,8 @@ class ExrVideoWriter:
                 "input_resolution": f"{enc_W}x{enc_H}",
                 "output_resolution": f"{out_W}x{out_H}",
                 "fps": fps,
+                "duration_seconds": frames_written / fps,
+                "preflight": preflight,
                 "codec": codec,
                 "crf": effective_crf,
                 "input_colorspace": input_colorspace,

@@ -5,11 +5,12 @@ from importlib.metadata import version
 from typing import Annotated
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
 from dpx_reader import DpxReader
 from exr_reader import ExrReader
-from exr_video_writer import ExrVideoWriter
+from exr_video_writer import ExrVideoWriter, VideoCancellation
 from tx_reader import TxReader
 
 mcp = MCPServer("mcp-server-openexr", version=version("mcp-server-openexr"))
@@ -93,13 +94,15 @@ async def get_exr_sequence_info(
     directory: Annotated[str, Field(description="Directory containing the EXR sequence")],
     pattern: Annotated[str, Field(description="Filename glob pattern, e.g. '*.exr' or 'beauty.*.exr'")] = "*.exr",
     max_files: Annotated[int, Field(description="Maximum number of files to scan", ge=1, le=500)] = 50,
+    fps: Annotated[float, Field(description="Frames per second for duration estimates", gt=0, allow_inf_nan=False)] = 24.0,
 ) -> dict:
     """
     Scan a directory for an EXR sequence. Reports frame range, missing frames,
-    and any inconsistencies in resolution or channels across frames.
+    and any inconsistencies in resolution or channels across frames. Preflight groups
+    all matching filenames and reports duplicate frame numbers and estimated durations.
     """
     return await _handle_errors(
-        asyncio.to_thread(EXR.get_sequence_info, directory, pattern, max_files)
+        asyncio.to_thread(EXR.get_sequence_info, directory, pattern, max_files, fps)
     )
 
 
@@ -161,6 +164,7 @@ async def extract_exr_part(
     Only essential header attributes are carried over; renderer-specific metadata
     (render times, camera matrices, etc.) is omitted since the source file retains
     the full record.
+    For tiled images, the result reports whether lower-resolution tile levels were discarded.
     """
     return await _handle_errors(
         asyncio.to_thread(EXR.extract_part, file_path, part_index, part_name)
@@ -172,7 +176,7 @@ async def exr_sequence_to_video(
     directory: Annotated[str, Field(description="Directory containing the EXR sequence")],
     output_path: Annotated[str, Field(description="Absolute path for the output video file (.mp4 or .mov)")],
     pattern: Annotated[str, Field(description="Filename glob pattern, e.g. '*.exr' or 'beauty.*.exr'")] = "*.exr",
-    fps: Annotated[float, Field(description="Frames per second", gt=0)] = 24.0,
+    fps: Annotated[float, Field(description="Frames per second", gt=0, allow_inf_nan=False)] = 24.0,
     codec: Annotated[
         str,
         Field(description="Video codec: 'h264' (mp4), 'h265' (mp4), 'prores_hq' (mov), 'prores_4444' (mov)")
@@ -187,7 +191,7 @@ async def exr_sequence_to_video(
     ] = "linear",
     output_colorspace: Annotated[
         str,
-        Field(description="Color space of the output video: 'srgb' (display-ready, default), 'linear' (Rec.709 linear, for editorial), 'acescg' (AP1 linear, for editorial/DI)")
+        Field(description="Output RGB encoding for a review proxy: 'srgb' (default), 'linear' (Rec.709 linear), or 'acescg' (AP1 linear)")
     ] = "srgb",
     tonemap: Annotated[
         str,
@@ -215,35 +219,44 @@ async def exr_sequence_to_video(
 
     Color pipeline: decode input gamma/primaries → Rec.709 linear working space
     → exposure → tonemap → convert to output primaries → encode output gamma → uint8.
+    RGB is clamped to 0–1 and quantized before encoding, including for ProRes.
+    The selected output color space is reported in the result; color tags are not set explicitly.
 
     Codec options:
     - h264: H.264, .mp4 — widely compatible, good for dailies and review
     - h265: H.265, .mp4 — better compression, requires modern player support
-    - prores_hq: Apple ProRes HQ, .mov — high quality, common in VFX and editorial
-    - prores_4444: Apple ProRes 4444, .mov — maximum quality. Alpha is encoded when auto-detection
+    - prores_hq: Apple ProRes HQ, .mov — review proxy
+    - prores_4444: Apple ProRes 4444, .mov — review proxy with optional alpha. Alpha is encoded when auto-detection
       finds an A channel or channels names a packed RGBA or layer with .A; three explicit
       channel names (R, G, B) produce video without alpha.
 
     Typical usage:
     - ACEScg EXR → sRGB review video: input_colorspace='acescg', output_colorspace='srgb'
     - Linear EXR → sRGB review video: input_colorspace='linear', output_colorspace='srgb'
-    - sRGB EXR → sRGB video (pass-through): input_colorspace='srgb', output_colorspace='srgb'
-    - ACEScg EXR → ACEScg editorial video: input_colorspace='acescg', output_colorspace='acescg'
+    - sRGB EXR → sRGB review video: input_colorspace='srgb', output_colorspace='srgb'
 
     Use tonemap='reinhard' when the source has HDR values well above 1.0.
     Frames are sorted by the last numeric run in the filename (e.g. frame.0001.exr, shot.10.beauty.exr).
+    The pattern must select one sequence with unique frame numbers. Missing frames are skipped;
+    preflight reports the duration estimate with and without the gaps.
     Each frame is rendered at its displayWindow size; frames whose displayWindow differs from
     the first frame are skipped. frame_errors lists at most 10 skipped frames and
     frame_error_count gives the total. The output file is only replaced
-    after ffmpeg succeeds.
+    after ffmpeg succeeds. Cancellation before replacement leaves the existing output in place.
     """
-    return await _handle_errors(
-        asyncio.to_thread(
-            VIDEO.exr_sequence_to_video,
-            directory, output_path, pattern, fps, codec, crf,
-            input_colorspace, output_colorspace, tonemap, exposure, scale, channels, part_index,
+    cancellation = VideoCancellation()
+    try:
+        return await _handle_errors(
+            asyncio.to_thread(
+                VIDEO.exr_sequence_to_video,
+                directory, output_path, pattern, fps, codec, crf,
+                input_colorspace, output_colorspace, tonemap, exposure, scale, channels, part_index,
+                cancellation=cancellation,
+            )
         )
-    )
+    except asyncio.CancelledError:
+        cancellation.cancel()
+        raise
 
 
 @mcp.tool()
@@ -368,6 +381,7 @@ async def get_tx_sequence_info(
     """
     Scan a directory for a TX texture sequence. Reports frame range, missing frames,
     and inconsistencies in resolution, channels, MIP level count, or tile size across frames.
+    Preflight groups all matching filenames and reports duplicate frame numbers.
     """
     return await _handle_errors(
         asyncio.to_thread(TX.get_sequence_info, directory, pattern, max_files)
@@ -391,6 +405,10 @@ async def reframe_exr(
             "When height changes: 'top', 'center', 'bottom'."
         ))
     ] = "center",
+    part_index: Annotated[
+        int | None,
+        Field(description="Removed parameter. Omit it to reframe every part.", deprecated=True),
+    ] = None,
 ) -> dict:
     """
     Adjust an EXR's aspect ratio by expanding (adding black borders) or cropping.
@@ -405,7 +423,10 @@ async def reframe_exr(
     Every part of a multi-part EXR is reframed the same way, since all parts must share
     one displayWindow. Deep parts, subsampled channels, and parts whose dataWindow differs
     from the displayWindow (overscan) are not supported. Output file must not be the same file as input.
+    For tiled images, the result lists parts whose lower-resolution tile levels were discarded.
     """
+    if part_index is not None:
+        raise ToolError("part_index was removed from reframe_exr; omit it to reframe every part")
     return await _handle_errors(
         asyncio.to_thread(EXR.reframe, input_path, output_path, target_ratio, mode, anchor)
     )
