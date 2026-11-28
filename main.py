@@ -7,10 +7,10 @@ from typing import Annotated
 from mcp.server.mcpserver import MCPServer
 from pydantic import Field
 
+from dpx_reader import DpxReader
 from exr_reader import ExrReader
 from exr_video_writer import ExrVideoWriter
 from tx_reader import TxReader
-from dpx_reader import DpxReader
 
 mcp = MCPServer("mcp-server-openexr", version=version("mcp-server-openexr"))
 EXR = ExrReader()
@@ -200,7 +200,9 @@ async def exr_sequence_to_video(
         Field(description=(
             "Channel names for RGB output. null = auto-detect. "
             "Use 3 separate names (e.g. ['R','G','B'] or ['beauty.R','beauty.G','beauty.B']) "
-            "or 1 packed channel with ≥3 components (e.g. ['RGBA'])."
+            "or 1 packed name ending in RGB/RGBA (e.g. ['RGBA'] or ['beauty.RGBA']), "
+            "or 1 layer name (e.g. ['beauty'] for beauty.R/G/B, plus beauty.A when present). "
+            "The A of a packed or layer name is used as alpha for prores_4444."
         ))
     ] = None,
     part_index: Annotated[int, Field(description="Part index to read (0-based)", ge=0)] = 0,
@@ -218,7 +220,9 @@ async def exr_sequence_to_video(
     - h264: H.264, .mp4 — widely compatible, good for dailies and review
     - h265: H.265, .mp4 — better compression, requires modern player support
     - prores_hq: Apple ProRes HQ, .mov — high quality, common in VFX and editorial
-    - prores_4444: Apple ProRes 4444, .mov — maximum quality, supports alpha
+    - prores_4444: Apple ProRes 4444, .mov — maximum quality. Alpha is encoded when auto-detection
+      finds an A channel or channels names a packed RGBA or layer with .A; three explicit
+      channel names (R, G, B) produce video without alpha.
 
     Typical usage:
     - ACEScg EXR → sRGB review video: input_colorspace='acescg', output_colorspace='srgb'
@@ -227,7 +231,11 @@ async def exr_sequence_to_video(
     - ACEScg EXR → ACEScg editorial video: input_colorspace='acescg', output_colorspace='acescg'
 
     Use tonemap='reinhard' when the source has HDR values well above 1.0.
-    Frames are sorted by the numeric run in the filename (e.g. frame.0001.exr, frame.0002.exr).
+    Frames are sorted by the last numeric run in the filename (e.g. frame.0001.exr, shot.10.beauty.exr).
+    Each frame is rendered at its displayWindow size; frames whose displayWindow differs from
+    the first frame are skipped. frame_errors lists at most 10 skipped frames and
+    frame_error_count gives the total. The output file is only replaced
+    after ffmpeg succeeds.
     """
     return await _handle_errors(
         asyncio.to_thread(
@@ -243,8 +251,8 @@ async def get_dpx_info(
     file_path: Annotated[str, Field(description="Absolute path to the DPX file")],
 ) -> dict:
     """
-    Return basic DPX file info: resolution, channel list, pixel format, bit depth,
-    transfer characteristic, colorimetric, packing, timecode, and input device.
+    Return basic DPX file info: resolution, image element count, channel list, pixel format,
+    bit depth, transfer characteristic, colorimetric, packing, timecode, and input device.
     Good starting point for inspecting a DPX frame from a film scan or digital camera.
     """
     return await _handle_errors(
@@ -255,6 +263,7 @@ async def get_dpx_info(
 @mcp.tool()
 async def get_dpx_header(
     file_path: Annotated[str, Field(description="Absolute path to the DPX file")],
+    subimage: Annotated[int, Field(description="Image element index (0-based) for multi-element DPX", ge=0)] = 0,
 ) -> dict:
     """
     Return all header metadata for the DPX file, including DPX-specific fields
@@ -262,7 +271,7 @@ async def get_dpx_header(
     timecode, and signal standard.
     """
     return await _handle_errors(
-        asyncio.to_thread(DPX.get_header, file_path)
+        asyncio.to_thread(DPX.get_header, file_path, subimage)
     )
 
 
@@ -274,14 +283,15 @@ async def get_dpx_pixel_stats(
         Field(description="Channel names to compute stats for; null means all channels")
     ] = None,
     ignore_nan: Annotated[bool, Field(description="Exclude NaN/Inf values from statistics")] = True,
+    subimage: Annotated[int, Field(description="Image element index (0-based) for multi-element DPX", ge=0)] = 0,
 ) -> dict:
     """
     Compute pixel statistics per channel: min, max, mean, percentiles (p25/p50/p75/p95),
-    and NaN/Inf pixel counts. For sub-16-bit DPX (e.g. 10-bit Cineon log), pixel values
-    are normalized to 0-1 from the UINT16 container; see the stats_note field for details.
+    and NaN/Inf pixel counts. Integer DPX (e.g. 10-bit Cineon log) is normalized to 0-1;
+    floating-point DPX is reported as-is. See the stats_note field for details.
     """
     return await _handle_errors(
-        asyncio.to_thread(DPX.get_pixel_stats, file_path, channels, ignore_nan)
+        asyncio.to_thread(DPX.get_pixel_stats, file_path, channels, ignore_nan, subimage)
     )
 
 
@@ -381,10 +391,6 @@ async def reframe_exr(
             "When height changes: 'top', 'center', 'bottom'."
         ))
     ] = "center",
-    part_index: Annotated[
-        int,
-        Field(description="Index of the part to reframe (0-based). Other parts are written unchanged.", ge=0)
-    ] = 0,
 ) -> dict:
     """
     Adjust an EXR's aspect ratio by expanding (adding black borders) or cropping.
@@ -396,10 +402,12 @@ async def reframe_exr(
     - When width changes (horizontal adjustment): left / center / right
     - When height changes (vertical adjustment): top / center / bottom
 
-    Deep EXR files are not supported. Output file must not be the same path as input.
+    Every part of a multi-part EXR is reframed the same way, since all parts must share
+    one displayWindow. Deep parts, subsampled channels, and parts whose dataWindow differs
+    from the displayWindow (overscan) are not supported. Output file must not be the same file as input.
     """
     return await _handle_errors(
-        asyncio.to_thread(EXR.reframe, input_path, output_path, target_ratio, mode, anchor, part_index)
+        asyncio.to_thread(EXR.reframe, input_path, output_path, target_ratio, mode, anchor)
     )
 
 

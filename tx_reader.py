@@ -1,12 +1,18 @@
 """Business logic layer for reading TX (OpenImageIO MIP-mapped texture) files."""
 
-import os
-import re
 import fnmatch
-import numpy as np
+import os
+from typing import Any
+
 import OpenImageIO as oiio
 
-from tx_types import typedesc_to_str, serialize_metadata_value
+from image_common import (
+    channel_stats,
+    frame_number,
+    missing_frames,
+    sort_by_frame_number,
+)
+from tx_types import open_input, serialize_metadata_value, typedesc_to_str
 
 
 class TxReader:
@@ -45,9 +51,10 @@ class TxReader:
             return {"error": err}
 
         file_size = os.path.getsize(file_path)
-        inp = oiio.ImageInput.open(file_path)
+        inp = open_input(file_path)
         try:
             mip_specs = self._collect_mip_levels(inp)
+            format_name = inp.format_name()
         finally:
             inp.close()
 
@@ -76,7 +83,7 @@ class TxReader:
             "file_path": file_path,
             "file_size_bytes": file_size,
             "file_size_mb": round(file_size / 1024 / 1024, 3),
-            "format_name": attribs.get("format", "tiff"),
+            "format_name": format_name,
             "mip_level_count": len(mip_levels),
             "mip_levels": mip_levels,
             "colorspace": attribs.get("oiio:ColorSpace"),
@@ -91,7 +98,7 @@ class TxReader:
         if not ok:
             return {"error": err}
 
-        inp = oiio.ImageInput.open(file_path)
+        inp = open_input(file_path)
         try:
             mip_specs = self._collect_mip_levels(inp)
         finally:
@@ -129,7 +136,7 @@ class TxReader:
         if not ok:
             return {"error": err}
 
-        inp = oiio.ImageInput.open(file_path)
+        inp = open_input(file_path)
         try:
             mip_specs = self._collect_mip_levels(inp)
         finally:
@@ -172,7 +179,7 @@ class TxReader:
         if not ok:
             return {"error": err}
 
-        inp = oiio.ImageInput.open(file_path)
+        inp = open_input(file_path)
         try:
             mip_specs = self._collect_mip_levels(inp)
             if not mip_specs:
@@ -199,40 +206,7 @@ class TxReader:
                     stats[ch_name] = {"error": f"Failed to read pixel data: {oiio.geterror()}"}
                     continue
 
-                flat = raw.flatten().astype(np.float64)
-                nan_count = int(np.count_nonzero(np.isnan(flat)))
-                inf_count = int(np.count_nonzero(np.isinf(flat)))
-                total_pixels = flat.size
-
-                valid = flat[np.isfinite(flat)] if ignore_nan else flat
-
-                if valid.size == 0:
-                    stats[ch_name] = {
-                        "pixel_count": total_pixels,
-                        "nan_count": nan_count,
-                        "inf_count": inf_count,
-                        "min": None,
-                        "max": None,
-                        "mean": None,
-                        "percentiles": {"p25": None, "p50": None, "p75": None, "p95": None},
-                        "warning": "All pixels are NaN or Inf",
-                    }
-                else:
-                    p25, p50, p75, p95 = np.percentile(valid, [25, 50, 75, 95])
-                    stats[ch_name] = {
-                        "pixel_count": total_pixels,
-                        "nan_count": nan_count,
-                        "inf_count": inf_count,
-                        "min": float(np.min(valid)),
-                        "max": float(np.max(valid)),
-                        "mean": float(np.mean(valid)),
-                        "percentiles": {
-                            "p25": float(p25),
-                            "p50": float(p50),
-                            "p75": float(p75),
-                            "p95": float(p95),
-                        },
-                    }
+                stats[ch_name] = channel_stats(raw, ignore_nan)
         finally:
             inp.close()
 
@@ -255,7 +229,7 @@ class TxReader:
         if not os.path.isdir(directory):
             return {"error": f"Directory not found: {directory}"}
 
-        all_files = sorted([
+        all_files = sort_by_frame_number([
             f for f in os.listdir(directory)
             if fnmatch.fnmatch(f.lower(), pattern.lower())
         ])
@@ -272,27 +246,24 @@ class TxReader:
         scanned_files = all_files[:max_files]
         truncated = len(all_files) > max_files
 
-        # Extract frame numbers from filenames
-        frame_numbers = []
-        frame_pattern = re.compile(r"(\d+)(?=\.\w+$)")
-        for fname in scanned_files:
-            m = frame_pattern.search(fname)
-            if m:
-                frame_numbers.append(int(m.group(1)))
+        frame_numbers = [n for n in map(frame_number, scanned_files) if n is not None]
 
         reference_info = None
         inconsistencies = []
-        files_info = []
+        files_info: list[dict[str, Any]] = []
+        unreadable = []
 
         for fname in scanned_files:
             fpath = os.path.join(directory, fname)
             inp = oiio.ImageInput.open(fpath)
             if inp is None:
                 files_info.append({"filename": fname, "error": oiio.geterror()})
+                unreadable.append(fname)
                 continue
             try:
                 if not inp.seek_subimage(0, 0):
                     files_info.append({"filename": fname, "error": "Cannot seek to subimage 0"})
+                    unreadable.append(fname)
                     continue
                 spec = inp.spec()
 
@@ -303,7 +274,7 @@ class TxReader:
                     mip_count += 1
                     level += 1
 
-                info = {
+                info: dict[str, Any] = {
                     "filename": fname,
                     "width": spec.width,
                     "height": spec.height,
@@ -349,15 +320,11 @@ class TxReader:
                 })
             except Exception as e:
                 files_info.append({"filename": fname, "error": str(e)})
+                unreadable.append(fname)
             finally:
                 inp.close()
 
-        # Detect missing frames
-        missing_frames = []
-        if len(frame_numbers) >= 2:
-            frame_set = set(frame_numbers)
-            full_range = range(min(frame_numbers), max(frame_numbers) + 1)
-            missing_frames = [f for f in full_range if f not in frame_set]
+        missing, missing_count = missing_frames(frame_numbers)
 
         return {
             "directory": directory,
@@ -369,10 +336,12 @@ class TxReader:
                 "start": min(frame_numbers) if frame_numbers else None,
                 "end": max(frame_numbers) if frame_numbers else None,
                 "count": len(frame_numbers),
-                "missing": missing_frames[:20],
+                "missing": missing,
+                "missing_count": missing_count,
             },
             "reference_info": reference_info,
-            "is_consistent": len(inconsistencies) == 0,
+            "is_consistent": not inconsistencies and not unreadable,
             "inconsistencies": inconsistencies,
+            "unreadable_files": unreadable,
             "files": files_info,
         }

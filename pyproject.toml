@@ -5,9 +5,9 @@ description = "MCP Server for querying OpenEXR file metadata, channels, and pixe
 requires-python = ">=3.11"
 dependencies = [
     "mcp>=2,<3",
-    "openexr>=3.3.0",
+    "openexr>=3.5.5",
     "numpy>=1.26.0",
-    "openimageio>=3.0.0",
+    "openimageio>=3.2.2.0",
     "imageio-ffmpeg>=0.4.9",
 ]
 
@@ -16,4 +16,25 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-py-modules = ["main", "exr_reader", "exr_types", "tx_reader", "tx_types", "dpx_reader", "dpx_types", "exr_video_writer"]
+py-modules = ["main", "image_common", "exr_reader", "exr_types", "tx_reader", "tx_types", "dpx_reader", "dpx_types", "exr_video_writer"]
+
+[dependency-groups]
+dev = [
+    "mypy>=2.4.1",
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+]
+
+[tool.ruff.lint]
+# Tools deliberately turn any exception into an error dict for the MCP client.
+ignore = ["BLE001", "S110"]
+
+[tool.mypy]
+python_version = "3.11"
+
+[[tool.mypy.overrides]]
+module = ["OpenEXR", "imageio_ffmpeg"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,12 +1,22 @@
 """Business logic layer for reading and writing OpenEXR files."""
 
-import os
-import re
 import fnmatch
+import os
+import shutil
+from typing import Any
+
 import numpy as np
 import OpenEXR
 
 from exr_types import compression_to_str, pixel_type_to_str, storage_type_to_str
+from image_common import (
+    channel_stats,
+    frame_number,
+    missing_frames,
+    sort_by_frame_number,
+)
+
+_DEEP_STORAGE = (OpenEXR.Storage.deepscanline, OpenEXR.Storage.deeptile)
 
 
 def _serialize_header_value(v):
@@ -50,16 +60,53 @@ def _serialize_header_value(v):
         return repr(v)
 
 
+def _open(file_path: str, header_only: bool = False) -> OpenEXR.File:
+    return OpenEXR.File(file_path, separate_channels=True, header_only=header_only)
+
+
+def _window(header: dict, key: str = "dataWindow") -> tuple[int, int, int, int]:
+    (xmin, ymin), (xmax, ymax) = header[key]
+    return int(xmin), int(ymin), int(xmax), int(ymax)
+
+
+def _window_size(header: dict, key: str = "dataWindow") -> tuple[int, int]:
+    xmin, ymin, xmax, ymax = _window(header, key)
+    return xmax - xmin + 1, ymax - ymin + 1
+
+
+def _channel_names(header: dict) -> list[str]:
+    return [c.name for c in header.get("channels", [])]
+
+
+def _is_deep(part) -> bool:
+    return part.type() in _DEEP_STORAGE
+
+
+def _samples(part, ch_name: str) -> np.ndarray:
+    """Flat float64 samples of a channel; deep channels are concatenated across pixels."""
+    px = part.channels[ch_name].pixels
+    if not _is_deep(part):
+        return np.asarray(px, dtype=np.float64).ravel()
+    per_pixel = [a for a in px.ravel() if a is not None and len(a)]
+    if not per_pixel:
+        return np.empty(0, dtype=np.float64)
+    return np.concatenate(per_pixel).astype(np.float64)
+
+
+def _deep_sample_counts(part, ch_name: str) -> np.ndarray:
+    px = part.channels[ch_name].pixels
+    return np.array([0 if a is None else len(a) for a in px.ravel()])
+
+
 class ExrReader:
     def validate_file(self, file_path: str) -> tuple[bool, str | None]:
-        """Check that the file exists and can be opened as an EXR."""
+        """Check that the file exists and its header can be read as an EXR."""
         if not os.path.exists(file_path):
             return False, f"File not found: {file_path}"
         if not os.path.isfile(file_path):
             return False, f"Path is not a file: {file_path}"
         try:
-            f = OpenEXR.File(file_path)
-            _ = f.parts
+            _ = _open(file_path, header_only=True).parts
             return True, None
         except Exception as e:
             return False, f"Failed to open EXR file: {e}"
@@ -70,18 +117,18 @@ class ExrReader:
         if not ok:
             return {"error": err}
 
-        f = OpenEXR.File(file_path)
-        parts = f.parts
+        parts = _open(file_path, header_only=True).parts
         file_size = os.path.getsize(file_path)
 
         parts_info = []
         for i, p in enumerate(parts):
-            channels = list(p.channels.keys())
+            channels = _channel_names(p.header)
+            width, height = _window_size(p.header)
             parts_info.append({
                 "index": i,
                 "name": p.name(),
-                "width": p.width(),
-                "height": p.height(),
+                "width": width,
+                "height": height,
                 "type": storage_type_to_str(p.type()),
                 "compression": compression_to_str(p.compression()),
                 "channels": channels,
@@ -102,16 +149,13 @@ class ExrReader:
         if not ok:
             return {"error": err}
 
-        f = OpenEXR.File(file_path)
-        parts = f.parts
+        parts = _open(file_path, header_only=True).parts
         if part_index >= len(parts):
             return {"error": f"part_index {part_index} out of range (file has {len(parts)} parts)"}
 
         p = parts[part_index]
-        raw_header = p.header
-
         serialized = {}
-        for k, v in raw_header.items():
+        for k, v in p.header.items():
             try:
                 serialized[k] = _serialize_header_value(v)
             except Exception as e:
@@ -130,8 +174,7 @@ class ExrReader:
         if not ok:
             return {"error": err}
 
-        f = OpenEXR.File(file_path)
-        parts = f.parts
+        parts = _open(file_path).parts
         if part_index >= len(parts):
             return {"error": f"part_index {part_index} out of range (file has {len(parts)} parts)"}
 
@@ -145,12 +188,13 @@ class ExrReader:
                 "p_linear": ch.pLinear,
             }
 
+        width, height = _window_size(p.header)
         return {
             "file_path": file_path,
             "part_index": part_index,
             "part_name": p.name(),
-            "width": p.width(),
-            "height": p.height(),
+            "width": width,
+            "height": height,
             "channels": channels_info,
         }
 
@@ -166,8 +210,7 @@ class ExrReader:
         if not ok:
             return {"error": err}
 
-        f = OpenEXR.File(file_path)
-        parts = f.parts
+        parts = _open(file_path).parts
         if part_index >= len(parts):
             return {"error": f"part_index {part_index} out of range (file has {len(parts)} parts)"}
 
@@ -184,60 +227,21 @@ class ExrReader:
 
         stats = {}
         for ch_name in target_channels:
-            ch = p.channels[ch_name]
-            arr = ch.pixels
-
-            if arr is None:
+            if p.channels[ch_name].pixels is None:
                 stats[ch_name] = {"error": "Failed to read pixel data"}
                 continue
+            stats[ch_name] = channel_stats(_samples(p, ch_name), ignore_nan)
 
-            # Flatten to 1D for statistics
-            flat = arr.flatten().astype(np.float64)
-
-            nan_count = int(np.count_nonzero(np.isnan(flat)))
-            inf_count = int(np.count_nonzero(np.isinf(flat)))
-            total_pixels = flat.size
-
-            if ignore_nan:
-                valid = flat[np.isfinite(flat)]
-            else:
-                valid = flat
-
-            if valid.size == 0:
-                stats[ch_name] = {
-                    "pixel_count": total_pixels,
-                    "nan_count": nan_count,
-                    "inf_count": inf_count,
-                    "min": None,
-                    "max": None,
-                    "mean": None,
-                    "percentiles": {"p25": None, "p50": None, "p75": None, "p95": None},
-                    "warning": "All pixels are NaN or Inf",
-                }
-            else:
-                p25, p50, p75, p95 = np.percentile(valid, [25, 50, 75, 95])
-                stats[ch_name] = {
-                    "pixel_count": total_pixels,
-                    "nan_count": nan_count,
-                    "inf_count": inf_count,
-                    "min": float(np.min(valid)),
-                    "max": float(np.max(valid)),
-                    "mean": float(np.mean(valid)),
-                    "percentiles": {
-                        "p25": float(p25),
-                        "p50": float(p50),
-                        "p75": float(p75),
-                        "p95": float(p95),
-                    },
-                }
-
-        return {
+        result: dict[str, Any] = {
             "file_path": file_path,
             "part_index": part_index,
             "part_name": p.name(),
             "ignore_nan": ignore_nan,
             "stats": stats,
         }
+        if _is_deep(p):
+            result["note"] = "Deep part: statistics cover all samples of all pixels"
+        return result
 
     def get_sequence_info(
         self,
@@ -249,7 +253,7 @@ class ExrReader:
         if not os.path.isdir(directory):
             return {"error": f"Directory not found: {directory}"}
 
-        all_files = sorted([
+        all_files = sort_by_frame_number([
             f for f in os.listdir(directory)
             if fnmatch.fnmatch(f.lower(), pattern.lower())
         ])
@@ -266,59 +270,51 @@ class ExrReader:
         scanned_files = all_files[:max_files]
         truncated = len(all_files) > max_files
 
-        # Extract frame numbers from filenames
-        frame_numbers = []
-        frame_pattern = re.compile(r"(\d+)(?=\.\w+$)")
-        for fname in scanned_files:
-            m = frame_pattern.search(fname)
-            if m:
-                frame_numbers.append(int(m.group(1)))
+        frame_numbers = [n for n in map(frame_number, scanned_files) if n is not None]
 
         # Use the first file as reference for consistency checks
         reference_info = None
         inconsistencies = []
-        files_info = []
+        files_info: list[dict[str, Any]] = []
+        unreadable = []
 
         for fname in scanned_files:
             fpath = os.path.join(directory, fname)
             try:
-                f = OpenEXR.File(fpath)
-                parts = f.parts
-                if parts:
-                    p = parts[0]
-                    info = {
-                        "filename": fname,
-                        "width": p.width(),
-                        "height": p.height(),
-                        "channels": sorted(p.channels.keys()),
-                        "compression": compression_to_str(p.compression()),
-                        "file_size_bytes": os.path.getsize(fpath),
-                    }
-                    if reference_info is None:
-                        reference_info = info.copy()
-                    else:
-                        diffs = []
-                        if info["width"] != reference_info["width"] or info["height"] != reference_info["height"]:
-                            diffs.append(
-                                f"Resolution mismatch: {info['width']}x{info['height']}"
-                                f" vs {reference_info['width']}x{reference_info['height']}"
-                            )
-                        if info["channels"] != reference_info["channels"]:
-                            diffs.append("Channel list mismatch")
-                        if diffs:
-                            inconsistencies.append({"filename": fname, "issues": diffs})
-                    files_info.append(info)
-                else:
+                parts = _open(fpath, header_only=True).parts
+                if not parts:
                     files_info.append({"filename": fname, "error": "No parts found"})
+                    unreadable.append(fname)
+                    continue
+                p = parts[0]
+                width, height = _window_size(p.header)
+                info: dict[str, Any] = {
+                    "filename": fname,
+                    "width": width,
+                    "height": height,
+                    "channels": sorted(_channel_names(p.header)),
+                    "compression": compression_to_str(p.compression()),
+                    "file_size_bytes": os.path.getsize(fpath),
+                }
+                if reference_info is None:
+                    reference_info = info.copy()
+                else:
+                    diffs = []
+                    if info["width"] != reference_info["width"] or info["height"] != reference_info["height"]:
+                        diffs.append(
+                            f"Resolution mismatch: {info['width']}x{info['height']}"
+                            f" vs {reference_info['width']}x{reference_info['height']}"
+                        )
+                    if info["channels"] != reference_info["channels"]:
+                        diffs.append("Channel list mismatch")
+                    if diffs:
+                        inconsistencies.append({"filename": fname, "issues": diffs})
+                files_info.append(info)
             except Exception as e:
                 files_info.append({"filename": fname, "error": str(e)})
+                unreadable.append(fname)
 
-        # Detect missing frames
-        missing_frames = []
-        if len(frame_numbers) >= 2:
-            frame_set = set(frame_numbers)
-            full_range = range(min(frame_numbers), max(frame_numbers) + 1)
-            missing_frames = [f for f in full_range if f not in frame_set]
+        missing, missing_count = missing_frames(frame_numbers)
 
         return {
             "directory": directory,
@@ -330,11 +326,13 @@ class ExrReader:
                 "start": min(frame_numbers) if frame_numbers else None,
                 "end": max(frame_numbers) if frame_numbers else None,
                 "count": len(frame_numbers),
-                "missing": missing_frames[:20],
+                "missing": missing,
+                "missing_count": missing_count,
             },
             "reference_info": reference_info,
-            "is_consistent": len(inconsistencies) == 0,
+            "is_consistent": not inconsistencies and not unreadable,
             "inconsistencies": inconsistencies,
+            "unreadable_files": unreadable,
             "files": files_info,
         }
 
@@ -351,11 +349,8 @@ class ExrReader:
             if not ok:
                 return {"error": err}
 
-        fa = OpenEXR.File(file_path_a)
-        fb = OpenEXR.File(file_path_b)
-
-        parts_a = fa.parts
-        parts_b = fb.parts
+        parts_a = _open(file_path_a).parts
+        parts_b = _open(file_path_b).parts
 
         if part_index >= len(parts_a):
             return {"error": f"file_a: part_index {part_index} out of range"}
@@ -373,47 +368,80 @@ class ExrReader:
         common = sorted(channels_a & channels_b)
 
         if channels:
-            missing = [c for c in channels if c not in channels_a and c not in channels_b]
+            missing = [c for c in channels if c not in common]
             if missing:
-                return {"error": f"Channels not found in either file: {missing}"}
-            compare_list = [c for c in channels if c in common]
+                return {
+                    "error": f"Channels not present in both files: {missing}",
+                    "channels_only_in_a": only_in_a,
+                    "channels_only_in_b": only_in_b,
+                }
+            compare_list = list(channels)
         else:
             compare_list = common
 
-        size_match = (pa.width() == pb.width() and pa.height() == pb.height())
+        size_a = _window_size(pa.header)
+        size_b = _window_size(pb.header)
+        window_a = _window(pa.header)
+        window_b = _window(pb.header)
+        size_match = size_a == size_b
 
-        channel_diffs = {}
-        if size_match and compare_list:
+        channel_diffs: dict[str, Any] = {}
+        if window_a != window_b:
+            channel_diffs = {
+                "error": (
+                    f"dataWindow mismatch, cannot compare pixels: {window_a} vs {window_b}"
+                )
+            }
+        elif _is_deep(pa) != _is_deep(pb):
+            channel_diffs = {"error": "Cannot compare a deep part with a flat part"}
+        else:
             for ch_name in compare_list:
-                arr_a = pa.channels[ch_name].pixels.flatten().astype(np.float64)
-                arr_b = pb.channels[ch_name].pixels.flatten().astype(np.float64)
+                ca, cb = pa.channels[ch_name], pb.channels[ch_name]
+                if (ca.xSampling, ca.ySampling) != (cb.xSampling, cb.ySampling):
+                    channel_diffs[ch_name] = {
+                        "error": (
+                            f"Sampling differs: ({ca.xSampling}, {ca.ySampling})"
+                            f" vs ({cb.xSampling}, {cb.ySampling})"
+                        ),
+                        "identical": False,
+                    }
+                    continue
+                if _is_deep(pa) and not np.array_equal(
+                    _deep_sample_counts(pa, ch_name), _deep_sample_counts(pb, ch_name)
+                ):
+                    channel_diffs[ch_name] = {"error": "Deep sample counts differ", "identical": False}
+                    continue
 
-                abs_diff = np.abs(arr_a - arr_b)
-                valid_mask = np.isfinite(arr_a) & np.isfinite(arr_b)
-                valid_diff = abs_diff[valid_mask]
+                arr_a = _samples(pa, ch_name)
+                arr_b = _samples(pb, ch_name)
+
+                finite_a = np.isfinite(arr_a)
+                finite_b = np.isfinite(arr_b)
+                valid_mask = finite_a & finite_b
+                same_nonfinite = (np.isnan(arr_a) & np.isnan(arr_b)) | (
+                    np.isinf(arr_a) & np.isinf(arr_b) & (arr_a == arr_b)
+                )
+                nonfinite_mismatch = int(np.count_nonzero(~valid_mask & ~same_nonfinite))
+                valid_diff = np.abs(arr_a[valid_mask] - arr_b[valid_mask])
 
                 channel_diffs[ch_name] = {
                     "max_abs_diff": float(np.max(valid_diff)) if valid_diff.size > 0 else None,
                     "mean_abs_diff": float(np.mean(valid_diff)) if valid_diff.size > 0 else None,
                     "rms_diff": float(np.sqrt(np.mean(valid_diff ** 2))) if valid_diff.size > 0 else None,
-                    "identical": bool(np.all(valid_diff == 0)),
+                    "identical": bool(nonfinite_mismatch == 0 and np.all(valid_diff == 0)),
                     "pixels_compared": int(valid_mask.sum()),
+                    "nonfinite_mismatch_count": nonfinite_mismatch,
                 }
-        elif not size_match:
-            channel_diffs = {
-                "error": (
-                    f"Resolution mismatch, cannot compare pixels: "
-                    f"{pa.width()}x{pa.height()} vs {pb.width()}x{pb.height()}"
-                )
-            }
 
         return {
             "file_path_a": file_path_a,
             "file_path_b": file_path_b,
             "part_index": part_index,
-            "size_a": {"width": pa.width(), "height": pa.height()},
-            "size_b": {"width": pb.width(), "height": pb.height()},
+            "size_a": {"width": size_a[0], "height": size_a[1]},
+            "size_b": {"width": size_b[0], "height": size_b[1]},
             "size_match": size_match,
+            "data_window_a": list(window_a),
+            "data_window_b": list(window_b),
             "channels_only_in_a": only_in_a,
             "channels_only_in_b": only_in_b,
             "common_channels": common,
@@ -428,16 +456,15 @@ class ExrReader:
         channels: list[str] | None = None,
     ) -> dict:
         """Validate that an EXR can be opened and optionally scan for NaN/Inf pixels."""
-        if not os.path.exists(file_path):
+        if not os.path.isfile(file_path):
             return {
                 "file_path": file_path,
                 "valid": False,
-                "error": "File not found",
+                "error": "File not found" if not os.path.exists(file_path) else "Path is not a file",
             }
 
         try:
-            f = OpenEXR.File(file_path)
-            parts = f.parts
+            parts = _open(file_path, header_only=not check_pixels).parts
         except Exception as e:
             return {
                 "file_path": file_path,
@@ -452,7 +479,16 @@ class ExrReader:
                 "error": "EXR file contains no parts",
             }
 
-        result = {
+        if channels:
+            all_names = {n for p in parts for n in _channel_names(p.header)}
+            missing = [c for c in channels if c not in all_names]
+            if missing:
+                return {
+                    "file_path": file_path,
+                    "error": f"Channels not found in any part: {missing}. Available: {sorted(all_names)}",
+                }
+
+        result: dict[str, Any] = {
             "file_path": file_path,
             "valid": True,
             "part_count": len(parts),
@@ -465,9 +501,8 @@ class ExrReader:
                 available = p.channels.keys()
                 target = [c for c in channels if c in available] if channels else list(available)
                 for ch_name in target:
-                    ch = p.channels[ch_name]
                     try:
-                        arr = ch.pixels.flatten().astype(np.float64)
+                        arr = _samples(p, ch_name)
                         nan_count = int(np.count_nonzero(np.isnan(arr)))
                         inf_count = int(np.count_nonzero(np.isinf(arr)))
                         if nan_count > 0 or inf_count > 0:
@@ -496,13 +531,29 @@ class ExrReader:
     # Header keys to carry over when extracting a part.
     # Renderer-specific metadata (husk:*, render times, camera matrices, etc.)
     # is intentionally omitted — the source file retains the full record.
-    _EXTRACT_HEADER_KEYS = {
+    _EXTRACT_HEADER_KEYS = frozenset({
         "dataWindow", "displayWindow", "pixelAspectRatio",
         "screenWindowCenter", "screenWindowWidth", "lineOrder",
-        "compression", "type", "name",
+        "compression", "type", "name", "tiles", "chromaticities",
         "oiio:ColorSpace", "output_colorspace", "typeSemantics",
         "frame", "FramesPerSecond",
-    }
+    })
+
+    def _essential_header(self, header: dict) -> dict:
+        return self._single_level({k: v for k, v in header.items() if k in self._EXTRACT_HEADER_KEYS})
+
+    @staticmethod
+    def _single_level(header: dict) -> dict:
+        out = dict(header)
+        tiles = out.get("tiles")
+        if tiles is not None and tiles.mode != OpenEXR.LevelMode.ONE_LEVEL:
+            # Only level 0 pixels are read, so the output cannot carry MIP/RIP levels.
+            one_level = OpenEXR.TileDescription()
+            one_level.xSize = tiles.xSize
+            one_level.ySize = tiles.ySize
+            one_level.mode = OpenEXR.LevelMode.ONE_LEVEL
+            out["tiles"] = one_level
+        return out
 
     def extract_part(
         self,
@@ -520,8 +571,7 @@ class ExrReader:
         if not ok:
             return {"error": err}
 
-        f = OpenEXR.File(file_path)
-        parts = f.parts
+        parts = _open(file_path).parts
 
         if part_name is not None:
             matches = [i for i, p in enumerate(parts) if p.name() == part_name]
@@ -537,7 +587,11 @@ class ExrReader:
         src_part = parts[resolved_index]
         part_name = src_part.name()
 
-        # Compute output path
+        if not part_name:
+            return {"error": f"Part {resolved_index} has no name; cannot derive an output directory"}
+        if part_name in (".", "..") or any(c in part_name for c in '/\\:'):
+            return {"error": f"Part name '{part_name}' is not usable as a directory name"}
+
         src_dir = os.path.dirname(os.path.abspath(file_path))
         src_filename = os.path.basename(file_path)
         output_dir = os.path.join(src_dir, part_name)
@@ -546,29 +600,26 @@ class ExrReader:
         if os.path.exists(output_dir):
             return {"error": f"Output directory already exists: {output_dir}"}
 
-        # Build a minimal header from the allowed keys
-        header = {k: v for k, v in src_part.header.items() if k in self._EXTRACT_HEADER_KEYS}
-
-        # Collect pixel arrays keyed by channel name
-        channels = {name: ch.pixels for name, ch in src_part.channels.items()}
+        header = self._essential_header(src_part.header)
 
         os.makedirs(output_dir)
         try:
-            new_part = OpenEXR.Part(header, channels)
+            new_part = OpenEXR.Part(header, dict(src_part.channels), part_name)
             OpenEXR.File([new_part]).write(output_path)
         except Exception as e:
-            # Roll back the directory if write fails
-            os.rmdir(output_dir)
+            # The directory was created by this call, so it is safe to remove with its contents.
+            shutil.rmtree(output_dir, ignore_errors=True)
             return {"error": f"Failed to write EXR: {e}"}
 
+        width, height = _window_size(src_part.header)
         return {
             "source_file": file_path,
             "part_index": resolved_index,
-            "part_name": src_part.name(),
+            "part_name": part_name,
             "output_path": output_path,
             "channels": list(src_part.channels.keys()),
-            "width": src_part.width(),
-            "height": src_part.height(),
+            "width": width,
+            "height": height,
             "file_size_bytes": os.path.getsize(output_path),
         }
 
@@ -579,21 +630,22 @@ class ExrReader:
         target_ratio: float,
         mode: str = "expand",
         anchor: str = "center",
-        part_index: int = 0,
     ) -> dict:
         """Adjust an EXR's aspect ratio by expanding (black borders) or cropping.
 
         Expand mode adds black (zero) padding to reach target_ratio.
         Crop mode removes pixels from edges to reach target_ratio.
         anchor controls which edge or side is kept as the reference point.
-        Only part_index is modified; other parts are written unchanged.
+        Every part gets the same transform: a multi-part EXR requires all parts
+        to share one displayWindow.
         """
         ok, err = self.validate_file(input_path)
         if not ok:
             return {"error": err}
 
-        if os.path.abspath(input_path) == os.path.abspath(output_path):
-            return {"error": "input_path and output_path must be different"}
+        same_path = os.path.normcase(os.path.abspath(input_path)) == os.path.normcase(os.path.abspath(output_path))
+        if same_path or (os.path.exists(output_path) and os.path.samefile(input_path, output_path)):
+            return {"error": "input_path and output_path must refer to different files"}
 
         if mode not in ("expand", "crop"):
             return {"error": f"mode must be 'expand' or 'crop', got '{mode}'"}
@@ -604,20 +656,24 @@ class ExrReader:
         if target_ratio <= 0:
             return {"error": "target_ratio must be positive"}
 
-        f = OpenEXR.File(input_path)
-        parts = f.parts
+        parts = _open(input_path).parts
 
-        if part_index >= len(parts):
-            return {"error": f"part_index {part_index} out of range (file has {len(parts)} parts)"}
+        for i, p in enumerate(parts):
+            if _is_deep(p):
+                return {"error": f"Part {i}: deep EXR (deepscanline/deeptile) is not supported"}
+            if _window(p.header) != _window(p.header, "displayWindow"):
+                return {
+                    "error": (
+                        f"Part {i}: dataWindow {_window(p.header)} differs from displayWindow "
+                        f"{_window(p.header, 'displayWindow')} (overscan or cropped data window); "
+                        "reframing such parts is not supported"
+                    )
+                }
+            subsampled = [n for n, ch in p.channels.items() if ch.xSampling != 1 or ch.ySampling != 1]
+            if subsampled:
+                return {"error": f"Part {i}: subsampled channels are not supported: {subsampled}"}
 
-        src_part = parts[part_index]
-
-        storage = src_part.type()
-        if storage in (OpenEXR.Storage.deepscanline, OpenEXR.Storage.deeptile):
-            return {"error": "Deep EXR (deepscanline/deeptile) is not supported"}
-
-        W = src_part.width()
-        H = src_part.height()
+        W, H = _window_size(parts[0].header, "displayWindow")
         current_ratio = W / H
 
         if abs(current_ratio - target_ratio) < 1e-4:
@@ -628,7 +684,6 @@ class ExrReader:
                 "ratio": round(current_ratio, 6),
             }
 
-        # Determine which axis changes and validate anchor
         if mode == "expand":
             change_axis = "x" if current_ratio < target_ratio else "y"
         else:  # crop
@@ -640,78 +695,48 @@ class ExrReader:
             return {"error": f"anchor '{anchor}' is not valid when height changes; use center, top, or bottom"}
 
         if change_axis == "x":
-            new_W = round(H * target_ratio)
-            new_H = H
+            new_W, new_H = round(H * target_ratio), H
         else:
-            new_W = W
-            new_H = round(W / target_ratio)
+            new_W, new_H = W, round(W / target_ratio)
 
-        # Read all channel pixel arrays
-        channels_in = {name: ch.pixels for name, ch in src_part.channels.items()}
+        if new_W < 1 or new_H < 1:
+            return {"error": f"target_ratio {target_ratio} would produce an empty image ({new_W}x{new_H})"}
 
-        # Apply transform to each channel
-        # Pixel arrays may be 2D (H, W) or 3D (H, W, N) for packed multi-component channels
-        channels_out = {}
-        if mode == "expand":
-            if change_axis == "x":
-                if anchor == "left":
-                    ox = 0
-                elif anchor == "right":
-                    ox = new_W - W
-                else:
-                    ox = (new_W - W) // 2
-                for name, arr in channels_in.items():
-                    canvas = np.zeros((new_H, new_W) + arr.shape[2:], dtype=arr.dtype)
-                    canvas[:, ox:ox + W] = arr
-                    channels_out[name] = canvas
-            else:
-                if anchor == "top":
-                    oy = 0
-                elif anchor == "bottom":
-                    oy = new_H - H
-                else:
-                    oy = (new_H - H) // 2
-                for name, arr in channels_in.items():
-                    canvas = np.zeros((new_H, new_W) + arr.shape[2:], dtype=arr.dtype)
-                    canvas[oy:oy + H, :] = arr
-                    channels_out[name] = canvas
-        else:  # crop
-            if change_axis == "x":
-                if anchor == "left":
-                    sx = 0
-                elif anchor == "right":
-                    sx = W - new_W
-                else:
-                    sx = (W - new_W) // 2
-                for name, arr in channels_in.items():
-                    channels_out[name] = np.ascontiguousarray(arr[:, sx:sx + new_W])
-            else:
-                if anchor == "top":
-                    sy = 0
-                elif anchor == "bottom":
-                    sy = H - new_H
-                else:
-                    sy = (H - new_H) // 2
-                for name, arr in channels_in.items():
-                    channels_out[name] = np.ascontiguousarray(arr[sy:sy + new_H, :])
+        def offset(extra: int, low: str, high: str) -> int:
+            return 0 if anchor == low else extra if anchor == high else extra // 2
 
-        # Build header: copy allowed keys, update window sizes
+        dx = offset(abs(new_W - W), "left", "right") if change_axis == "x" else 0
+        dy = offset(abs(new_H - H), "top", "bottom") if change_axis == "y" else 0
+
+        def transform(arr: np.ndarray) -> np.ndarray:
+            if mode == "expand":
+                canvas = np.zeros((new_H, new_W) + arr.shape[2:], dtype=arr.dtype)
+                canvas[dy:dy + H, dx:dx + W] = arr
+                return canvas
+            return np.ascontiguousarray(arr[dy:dy + new_H, dx:dx + new_W])
+
         # dataWindow/displayWindow format: (np.array([xmin, ymin]), np.array([xmax, ymax]))
-        header = {k: v for k, v in src_part.header.items() if k in self._EXTRACT_HEADER_KEYS}
         new_window = (
             np.array([0, 0], dtype=np.int32),
             np.array([new_W - 1, new_H - 1], dtype=np.int32),
         )
-        header["dataWindow"] = new_window
-        header["displayWindow"] = new_window
+        out_parts = []
+        for p in parts:
+            header = self._essential_header(p.header)
+            header["dataWindow"] = new_window
+            header["displayWindow"] = new_window
+            channels = {
+                name: OpenEXR.Channel(name, transform(ch.pixels), 1, 1, ch.pLinear)
+                for name, ch in p.channels.items()
+            }
+            out_parts.append(OpenEXR.Part(header, channels, p.name()))
 
         output_dir = os.path.dirname(os.path.abspath(output_path))
         if output_dir:
             os.makedirs(output_dir, exist_ok=True)
 
         try:
-            new_part = OpenEXR.Part(header, channels_out)
-            OpenEXR.File([new_part]).write(output_path)
+            OpenEXR.File(out_parts).write(output_path)
         except Exception as e:
             return {"error": f"Failed to write EXR: {e}"}
 
@@ -727,6 +752,7 @@ class ExrReader:
             "new_height": new_H,
             "new_ratio": round(new_W / new_H, 6),
             "target_ratio": target_ratio,
-            "channels": list(channels_out.keys()),
+            "part_count": len(out_parts),
+            "channels": {p.name() or str(i): list(p.channels.keys()) for i, p in enumerate(parts)},
             "file_size_bytes": os.path.getsize(output_path),
         }

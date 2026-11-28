@@ -2,17 +2,21 @@
 
 import fnmatch
 import os
-import re
+import shutil
 import subprocess
+import tempfile
+from typing import Any
 
 import imageio_ffmpeg
 import numpy as np
 import OpenEXR
 
+from image_common import sort_by_frame_number
+
 _CODEC_BASE = {
     "h264":        ["-c:v", "libx264",   "-pix_fmt", "yuv420p"],
     "h265":        ["-c:v", "libx265",   "-pix_fmt", "yuv420p"],
-    "prores_hq":   ["-c:v", "prores_ks", "-profile:v", "3"],
+    "prores_hq":   ["-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le"],
     "prores_4444": ["-c:v", "prores_ks", "-profile:v", "4"],
 }
 
@@ -21,11 +25,11 @@ _CRF_CODECS = {"h264", "h265"}
 
 _EVEN_DIM_CODECS = {"h264", "h265"}
 
-# ACEScg (AP1) ↔ linear Rec.709 matrices (ACES CTL specification)
+# ACEScg (AP1) -> linear Rec.709 (ACES / OCIO reference values)
 _AP1_TO_REC709 = np.array([
-    [ 1.7050509508950576, -0.1375690625174089, -0.09139290469178879],
-    [-0.7022008975075449,  1.6407397736069257,  0.01694323600833710],
-    [ 0.0317562669406936, -0.0407505738058769,  0.90449476825212970],
+    [ 1.7050509926, -0.6217921206, -0.0832588720],
+    [-0.1302564175,  1.1408047366, -0.0105483191],
+    [-0.0240033568, -0.1289689761,  1.1529723329],
 ], dtype=np.float32)
 
 _REC709_TO_AP1 = np.linalg.inv(_AP1_TO_REC709).astype(np.float32)
@@ -33,53 +37,65 @@ _REC709_TO_AP1 = np.linalg.inv(_AP1_TO_REC709).astype(np.float32)
 _VALID_COLORSPACES = ("linear", "acescg", "srgb")
 
 
-def _sort_by_frame_number(filenames: list[str]) -> list[str]:
-    _re = re.compile(r"(\d+)(?=\.\w+$)")
+def _resolve_channels(
+    available: set[str],
+    requested: list[str] | None,
+) -> tuple[tuple[list[str], str | None] | None, str | None]:
+    """Return ((rgb_names, alpha_name), None) or (None, error_str).
 
-    def _key(f: str):
-        m = _re.search(f)
-        return (int(m.group(1)), f) if m else (float("inf"), f)
-
-    return sorted(filenames, key=_key)
-
-
-def _auto_detect_rgb_channels(available: set[str]) -> tuple[list[str] | None, str | None]:
-    if all(c in available for c in ("R", "G", "B")):
-        return ["R", "G", "B"], None
-    for packed in ("RGBA", "RGB", "rgba", "rgb"):
-        if packed in available:
-            return [packed], None
-    return None, f"Could not auto-detect RGB channels. Available: {sorted(available)}"
-
-
-def _build_rgb_frame(
-    part: OpenEXR.Part,
-    ch_names: list[str],
-) -> tuple[np.ndarray | None, str | None]:
-    """Return (H, W, 3) float32 array, or (None, error_str).
-
-    ch_names: 3 separate names ["R","G","B"] or 1 packed name with ≥3 components ["RGBA"].
+    requested: None (auto-detect), 3 names, or 1 packed name such as 'RGBA', 'beauty.RGB',
+    or a bare layer name such as 'beauty' (beauty.R/G/B, plus beauty.A when present).
     """
-    available = part.channels.keys()
+    if requested is None:
+        for r, g, b, a in (("R", "G", "B", "A"), ("r", "g", "b", "a")):
+            if {r, g, b} <= available:
+                return ([r, g, b], a if a in available else None), None
+        return None, f"Could not auto-detect RGB channels. Available: {sorted(available)}"
 
-    if len(ch_names) == 1:
-        name = ch_names[0]
-        if name not in available:
-            return None, f"Channel '{name}' not found. Available: {sorted(available)}"
-        px = part.channels[name].pixels.astype(np.float32)
-        if px.ndim != 3 or px.shape[2] < 3:
-            return None, f"Channel '{name}' has shape {px.shape}; expected (H, W, ≥3)"
-        return px[..., :3], None
+    if len(requested) == 3:
+        names, alpha = list(requested), None
+    elif len(requested) == 1:
+        packed = requested[0]
+        candidates = []
+        suffix = next((s for s in ("RGBA", "rgba", "RGB", "rgb") if packed.endswith(s)), None)
+        if suffix:
+            candidates.append((packed[: -len(suffix)], suffix))
+        # A layer named e.g. 'lookRGB' also ends in RGB, so the bare-layer reading is always a fallback.
+        layer = packed + "."
+        candidates.append((layer, "RGBA" if layer + "A" in available else "RGB"))
 
-    arrays = []
-    for name in ch_names:
-        if name not in available:
-            return None, f"Channel '{name}' not found. Available: {sorted(available)}"
-        px = part.channels[name].pixels.astype(np.float32)
-        if px.ndim == 3:
-            px = px[..., 0]
-        arrays.append(px)
-    return np.stack(arrays, axis=-1), None
+        def expand(prefix: str, letters: str) -> tuple[list[str], str | None]:
+            return [prefix + c for c in letters[:3]], (prefix + letters[3] if len(letters) == 4 else None)
+
+        expanded = [expand(p, letters) for p, letters in candidates]
+        names, alpha = next(
+            (e for e in expanded if all(n in available for n in e[0] + ([e[1]] if e[1] else []))),
+            expanded[0],
+        )
+    else:
+        return None, f"channels must be 3 names or 1 packed RGB/RGBA or layer name, got {len(requested)}"
+
+    missing = [n for n in names + ([alpha] if alpha else []) if n not in available]
+    if missing:
+        return None, f"Channels not found: {missing}. Available: {sorted(available)}"
+    return (names, alpha), None
+
+
+def _display_canvas(part: OpenEXR.Part, name: str) -> np.ndarray:
+    """Place a channel's dataWindow pixels on a zero canvas the size of the displayWindow."""
+    ch = part.channels[name]
+    if ch.xSampling != 1 or ch.ySampling != 1:
+        raise ValueError(f"channel '{name}' is subsampled ({ch.xSampling}, {ch.ySampling}); not supported")
+    (dx0, dy0), (dx1, dy1) = part.header["dataWindow"]
+    (wx0, wy0), (wx1, wy1) = part.header["displayWindow"]
+    px = np.asarray(ch.pixels, dtype=np.float32)
+    canvas = np.zeros((int(wy1 - wy0 + 1), int(wx1 - wx0 + 1)), dtype=np.float32)
+
+    x0, y0 = max(dx0, wx0), max(dy0, wy0)
+    x1, y1 = min(dx1, wx1), min(dy1, wy1)
+    if x0 <= x1 and y0 <= y1:
+        canvas[y0 - wy0:y1 - wy0 + 1, x0 - wx0:x1 - wx0 + 1] = px[y0 - dy0:y1 - dy0 + 1, x0 - dx0:x1 - dx0 + 1]
+    return canvas
 
 
 def _apply_matrix(rgb: np.ndarray, matrix: np.ndarray) -> np.ndarray:
@@ -90,7 +106,7 @@ def _apply_matrix(rgb: np.ndarray, matrix: np.ndarray) -> np.ndarray:
 def _srgb_decode(rgb: np.ndarray) -> np.ndarray:
     """sRGB gamma → linear light."""
     rgb = rgb.astype(np.float32)
-    return np.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4)
+    return np.where(rgb <= 0.04045, rgb / 12.92, ((np.maximum(rgb, 0.04045) + 0.055) / 1.055) ** 2.4)
 
 
 def _srgb_encode(rgb: np.ndarray) -> np.ndarray:
@@ -105,7 +121,7 @@ def _color_pipeline(
     output_colorspace: str,
     tonemap: str,
     exposure: float,
-) -> tuple[np.ndarray | None, str | None]:
+) -> np.ndarray:
     """Convert (H, W, 3) float32 from input_colorspace to output_colorspace → uint8.
 
     Pipeline:
@@ -116,33 +132,26 @@ def _color_pipeline(
     5. Encode output gamma
     6. Clamp [0, 1] → uint8
     """
-    # 1. Bring everything into linear Rec.709
     if input_colorspace == "srgb":
         rgb = _srgb_decode(rgb)
     elif input_colorspace == "acescg":
         rgb = _apply_matrix(rgb, _AP1_TO_REC709)
-    # linear: already in Rec.709 linear, no-op
 
-    # 2. Exposure
     rgb = rgb * float(exposure)
 
-    # 3. Tone mapping
     if tonemap == "reinhard":
+        # x/(1+x) has a pole at -1, so negative values are clamped first.
+        rgb = np.maximum(rgb, 0.0)
         rgb = rgb / (1.0 + rgb)
-    elif tonemap != "none":
-        return None, f"tonemap must be 'none' or 'reinhard', got '{tonemap}'"
 
-    # 4. Convert primaries to output space
     if output_colorspace == "acescg":
         rgb = _apply_matrix(rgb, _REC709_TO_AP1)
-    # srgb / linear: stays in Rec.709
 
-    # 5. Clamp and encode output gamma
-    rgb = np.clip(rgb, 0.0, 1.0)
+    rgb = np.clip(np.nan_to_num(rgb, nan=0.0), 0.0, 1.0)
     if output_colorspace == "srgb":
         rgb = _srgb_encode(rgb)
 
-    return (rgb * 255.0).round().astype(np.uint8), None
+    return (rgb * 255.0).round().astype(np.uint8)
 
 
 class ExrVideoWriter:
@@ -168,11 +177,13 @@ class ExrVideoWriter:
         if codec not in _CODEC_BASE:
             return {"error": f"codec must be one of {list(_CODEC_BASE.keys())}, got '{codec}'"}
 
+        notes = []
         if crf is not None:
-            if codec not in _CRF_CODECS:
-                return {"error": f"crf is only supported for h264/h265, not '{codec}'"}
             if not (0 <= crf <= 51):
                 return {"error": f"crf must be between 0 and 51, got {crf}"}
+            if codec not in _CRF_CODECS:
+                notes.append(f"crf ignored for {codec}")
+                crf = None
         effective_crf = crf if crf is not None else _DEFAULT_CRF.get(codec)
 
         if input_colorspace not in _VALID_COLORSPACES:
@@ -197,30 +208,40 @@ class ExrVideoWriter:
         if not matched:
             return {"error": f"No files found matching '{pattern}' in {directory}"}
 
-        sorted_files = _sort_by_frame_number(matched)
+        sorted_files = sort_by_frame_number(matched)
 
-        first_path = os.path.join(directory, sorted_files[0])
         try:
-            f0 = OpenEXR.File(first_path)
+            f0 = OpenEXR.File(os.path.join(directory, sorted_files[0]), separate_channels=True, header_only=True)
             if part_index >= len(f0.parts):
                 return {"error": f"part_index {part_index} out of range (file has {len(f0.parts)} parts)"}
-            p0 = f0.parts[part_index]
-            W, H = p0.width(), p0.height()
-
-            if channels:
-                ch_names = channels
-            else:
-                ch_names, err = _auto_detect_rgb_channels(set(p0.channels.keys()))
-                if err:
-                    return {"error": err}
-
-            _, err = _build_rgb_frame(p0, ch_names)
-            if err:
+            h0 = f0.parts[part_index].header
+            resolved, err = _resolve_channels({c.name for c in h0["channels"]}, channels)
+            if resolved is None:
                 return {"error": err}
+            rgb_names, alpha_name = resolved
+            if codec != "prores_4444":
+                alpha_name = None
+            subsampled = [
+                c.name for c in h0["channels"]
+                if c.name in rgb_names + [alpha_name] and (c.xSampling != 1 or c.ySampling != 1)
+            ]
+            if subsampled:
+                return {"error": f"Subsampled channels are not supported: {subsampled}"}
+            (wx0, wy0), (wx1, wy1) = h0["displayWindow"]
+            W, H = int(wx1 - wx0 + 1), int(wy1 - wy0 + 1)
         except Exception as e:
             return {"error": f"Failed to read first frame '{sorted_files[0]}': {e}"}
 
-        enc_W, enc_H = W - (W % 2), H - (H % 2)
+        use_alpha = alpha_name is not None
+        if codec == "prores_4444" and alpha_name is None and channels is None:
+            notes.append("no alpha channel found; encoding without alpha")
+
+        if codec in _EVEN_DIM_CODECS:
+            # Crop odd sizes to even, except 1 px: the scale filter below then produces a valid size.
+            enc_W = W - (W % 2) if W > 1 else W
+            enc_H = H - (H % 2) if H > 1 else H
+        else:
+            enc_W, enc_H = W, H
 
         out_W = max(2, round(enc_W * scale))
         out_H = max(2, round(enc_H * scale))
@@ -229,85 +250,124 @@ class ExrVideoWriter:
             out_H -= out_H % 2
 
         vf_args = []
-        if abs(scale - 1.0) > 1e-6:
+        if (out_W, out_H) != (enc_W, enc_H):
             vf_args = ["-vf", f"scale={out_W}:{out_H}"]
 
-        dim_notes = []
         if enc_W != W or enc_H != H:
-            dim_notes.append(f"input cropped to {enc_W}x{enc_H} (even dimensions required)")
+            notes.append(f"input cropped to {enc_W}x{enc_H} (even dimensions required)")
+        if (out_W, out_H) != (round(enc_W * scale), round(enc_H * scale)) and min(enc_W, enc_H) == 1:
+            notes.append(f"output scaled to {out_W}x{out_H} (encoder minimum is 2 px)")
         if out_W != round(enc_W * scale) or out_H != round(enc_H * scale):
-            dim_notes.append(f"output adjusted to {out_W}x{out_H} (even dimensions required)")
+            notes.append(f"output adjusted to {out_W}x{out_H} (even dimensions required)")
 
         codec_args = list(_CODEC_BASE[codec])
+        if codec == "prores_4444":
+            codec_args += ["-pix_fmt", "yuva444p10le" if use_alpha else "yuv444p10le"]
         if effective_crf is not None:
             codec_args += ["-crf", str(effective_crf)]
 
-        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-        cmd = [
-            ffmpeg_exe, "-y",
-            "-f", "rawvideo", "-vcodec", "rawvideo",
-            "-s", f"{enc_W}x{enc_H}",
-            "-r", str(fps),
-            "-pix_fmt", "rgb24",
-            "-i", "pipe:0",
-            *vf_args,
-            *codec_args,
-            output_path,
-        ]
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+        # A private staging directory per call, beside the output so os.replace stays on one
+        # filesystem. ffmpeg creates the file itself, so it gets normal permissions, and the short
+        # name keeps the output extension because ffmpeg picks the container from it.
+        staging_dir = tempfile.mkdtemp(prefix=".exr2video-", dir=out_dir)
+        partial_path = os.path.join(staging_dir, "out" + os.path.splitext(output_path)[1])
+        try:
+            ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+            cmd = [
+                ffmpeg_exe, "-y",
+                "-f", "rawvideo", "-vcodec", "rawvideo",
+                "-s", f"{enc_W}x{enc_H}",
+                "-r", str(fps),
+                "-pix_fmt", "rgba" if use_alpha else "rgb24",
+                "-i", "pipe:0",
+                *vf_args,
+                *codec_args,
+                partial_path,
+            ]
 
-        frames_written = 0
-        frame_errors = []
+            frames_written = 0
+            frame_errors = []
+            pipe_broken = False
 
-        for fname in sorted_files:
-            fpath = os.path.join(directory, fname)
-            try:
-                f = OpenEXR.File(fpath)
-                part = f.parts[part_index]
-                rgb, err = _build_rgb_frame(part, ch_names)
-                if err:
-                    frame_errors.append(f"{fname}: {err}")
-                    continue
+            # stderr goes to a file: a pipe left unread until the end can fill and deadlock ffmpeg.
+            with tempfile.TemporaryFile() as stderr_file:
+                proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=stderr_file)
+                stdin = proc.stdin
+                assert stdin is not None
+                try:
+                    for fname in sorted_files:
+                        fpath = os.path.join(directory, fname)
+                        try:
+                            part = OpenEXR.File(fpath, separate_channels=True).parts[part_index]
+                            (x0, y0), (x1, y1) = part.header["displayWindow"]
+                            if (int(x1 - x0 + 1), int(y1 - y0 + 1)) != (W, H):
+                                frame_errors.append(
+                                    f"{fname}: displayWindow {x1 - x0 + 1}x{y1 - y0 + 1} differs from first frame {W}x{H}; skipped"
+                                )
+                                continue
+                            rgb = np.stack([_display_canvas(part, n) for n in rgb_names], axis=-1)
+                            frame = _color_pipeline(rgb, input_colorspace, output_colorspace, tonemap, exposure)
+                            if alpha_name is not None:
+                                alpha = np.clip(np.nan_to_num(_display_canvas(part, alpha_name)), 0.0, 1.0)
+                                frame = np.concatenate(
+                                    [frame, (alpha * 255.0).round().astype(np.uint8)[..., None]], axis=-1
+                                )
+                        except Exception as e:
+                            frame_errors.append(f"{fname}: {e}")
+                            continue
 
-                uint8_frame, err = _color_pipeline(
-                    rgb, input_colorspace, output_colorspace, tonemap, exposure
-                )
-                if err:
-                    proc.stdin.close()
+                        try:
+                            stdin.write(np.ascontiguousarray(frame[:enc_H, :enc_W]).tobytes())
+                        except OSError:
+                            pipe_broken = True
+                            break
+                        frames_written += 1
+
+                    try:
+                        stdin.close()
+                    except OSError:
+                        pipe_broken = True
                     proc.wait()
-                    return {"error": err}
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
 
-                proc.stdin.write(uint8_frame[:enc_H, :enc_W].tobytes())
-                frames_written += 1
-            except Exception as e:
-                frame_errors.append(f"{fname}: {e}")
+                stderr_file.seek(0)
+                stderr_text = stderr_file.read().decode(errors="replace")
 
-        proc.stdin.close()
-        _, stderr_bytes = proc.communicate()
+            if proc.returncode != 0 or pipe_broken or frames_written == 0:
+                result: dict[str, Any] = {
+                    "error": "ffmpeg encoding failed" if proc.returncode != 0 or pipe_broken else "No frames could be encoded",
+                    "stderr": stderr_text[-2000:],
+                }
+                if frame_errors:
+                    result["frame_errors"] = frame_errors[:10]
+                    result["frame_error_count"] = len(frame_errors)
+                return result
 
-        if proc.returncode != 0:
-            return {
-                "error": "ffmpeg encoding failed",
-                "stderr": stderr_bytes.decode(errors="replace")[-2000:],
+            os.replace(partial_path, output_path)
+
+            result = {
+                "output_path": output_path,
+                "frames": frames_written,
+                "input_resolution": f"{enc_W}x{enc_H}",
+                "output_resolution": f"{out_W}x{out_H}",
+                "fps": fps,
+                "codec": codec,
+                "crf": effective_crf,
+                "input_colorspace": input_colorspace,
+                "output_colorspace": output_colorspace,
+                "tonemap": tonemap,
+                "exposure": exposure,
+                "scale": scale,
+                "channels": rgb_names + ([alpha_name] if use_alpha else []),
             }
-
-        result = {
-            "output_path": output_path,
-            "frames": frames_written,
-            "input_resolution": f"{enc_W}x{enc_H}",
-            "output_resolution": f"{out_W}x{out_H}",
-            "fps": fps,
-            "codec": codec,
-            "crf": effective_crf,
-            "input_colorspace": input_colorspace,
-            "output_colorspace": output_colorspace,
-            "tonemap": tonemap,
-            "exposure": exposure,
-            "scale": scale,
-            "channels": ch_names,
-        }
-        if dim_notes:
-            result["notes"] = dim_notes
-        if frame_errors:
-            result["frame_errors"] = frame_errors[:10]
-        return result
+            if notes:
+                result["notes"] = notes
+            if frame_errors:
+                result["frame_errors"] = frame_errors[:10]
+                result["frame_error_count"] = len(frame_errors)
+            return result
+        finally:
+            shutil.rmtree(staging_dir, ignore_errors=True)
