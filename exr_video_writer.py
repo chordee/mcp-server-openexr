@@ -165,8 +165,8 @@ class VideoCancellation:
         self._process: subprocess.Popen[bytes] | None = None
 
     def cancel(self) -> None:
-        self.cancelled.set()
         with self._lock:
+            self.cancelled.set()
             if self._process is not None and self._process.poll() is None:
                 with suppress(ProcessLookupError):
                     self._process.kill()

@@ -5,9 +5,10 @@ import re
 import subprocess
 import sys
 import tracemalloc
+from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock
 
 import imageio_ffmpeg
 import numpy as np
@@ -529,6 +530,36 @@ def test_cancelled_video_stops_encoder_and_keeps_existing_output(tmp_path, monke
                 await asyncio.sleep(0.01)
 
     asyncio.run(cancel_conversion())
+    assert dst.read_bytes() == b"previous output"
+
+
+def test_video_cancellation_waits_for_publication_lock(tmp_path, monkeypatch):
+    cancellation = exr_video_writer.VideoCancellation()
+    waiting = Event()
+    lock = Lock()
+
+    class ObservedLock:
+        def __enter__(self):
+            if not lock.acquire(blocking=False):
+                waiting.set()
+                lock.acquire()
+
+        def __exit__(self, *_):
+            lock.release()
+
+    monkeypatch.setattr(cancellation, "_lock", ObservedLock())
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        with lock:
+            result = worker.submit(cancellation.cancel)
+            assert waiting.wait(5)
+            assert not cancellation.cancelled.is_set()
+        result.result(timeout=5)
+
+    staged = tmp_path / "staged.mp4"
+    staged.write_bytes(b"new output")
+    dst = tmp_path / "preview.mp4"
+    dst.write_bytes(b"previous output")
+    assert not cancellation.publish(str(staged), str(dst))
     assert dst.read_bytes() == b"previous output"
 
 
